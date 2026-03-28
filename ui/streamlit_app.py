@@ -491,7 +491,10 @@ def build_example_questions(path: str, schema_json: str, dataset_source: str) ->
     return unique[:24]
 
 
-schema_json       = json.dumps({**schema, "is_time_series": schema.get("is_time_series", lr.is_time_series if lr else False)})
+schema_json       = json.dumps(
+    {**schema, "is_time_series": schema.get("is_time_series", lr.is_time_series if lr else False)},
+    default=str,
+)
 example_questions = build_example_questions(csv_path, schema_json, source_type)
 
 # ---------------------------------------------------------------------------
@@ -536,7 +539,8 @@ st.markdown(f"""
 
 @st.cache_data(show_spinner="Running statistical analysis…")
 def run_phase1(path: str):
-    df = pd.read_csv(path)
+    # Reuse Polars/cached fast path from csv_loader (same cache as AI / TS tabs).
+    df = load_csv(path, use_cache=True).df
     a  = DataAnalyzer(df)
     return a.run(), a.cleaned_df
 
@@ -710,7 +714,32 @@ with tabs[0]:
                         unsafe_allow_html=True)
             continue
 
+        tool_output_raw = res.get("tool_output") or {}
+        if tool_output_raw.get("needs_clarification") or res.get("needs_clarification"):
+            cq = tool_output_raw.get("clarification_question") or res.get("clarification_question") or "Could you be more specific?"
+            st.markdown(f"""
+            <div class="agent-card system">
+              🤔 <strong>Clarification Needed</strong>
+              <span class="badge badge-amber">ambiguous query</span>
+            </div>""", unsafe_allow_html=True)
+            st.markdown(f'<div class="insight-item">❓ {cq}</div>', unsafe_allow_html=True)
+            st.divider()
+            continue
+
         intent      = res.get("intent", "")
+
+        if intent == "general_question":
+            general_text = (res.get("tool_output") or {}).get("explanation") or res.get("explanation") or res.get("answer_summary") or ""
+            if general_text:
+                st.markdown(f"""
+                <div class="agent-card system">
+                  🤖 <strong>Agent</strong>
+                  <span class="badge badge-blue">conversation</span>
+                  <span class="badge badge-amber">{res.get("total_time_ms", 0):.0f}ms</span>
+                </div>""", unsafe_allow_html=True)
+                st.markdown(f'<div class="insight-item">💬 {general_text}</div>', unsafe_allow_html=True)
+            st.divider()
+            continue
         sql_method  = res.get("sql_method", "")
         insights    = res.get("insights", [])
         total_ms    = res.get("total_time_ms", 0)
@@ -886,6 +915,20 @@ with tabs[0]:
                         for note in chart_explanations:
                             st.markdown(f'<div class="insight-item">📌 {note}</div>',
                                         unsafe_allow_html=True)
+
+        exec_steps = tool_output_raw.get("execution_steps") or res.get("execution_steps") or []
+        if exec_steps:
+            with st.expander("📋 Execution Plan", expanded=False):
+                for step_text in exec_steps:
+                    st.markdown(f"- {step_text}")
+
+        critic_status = tool_output_raw.get("critic_status") or res.get("critic_status", "")
+        if critic_status == "needs_revision":
+            critic_issues = tool_output_raw.get("critic_issues") or res.get("critic_issues", [])
+            if critic_issues:
+                with st.expander("🔍 Quality Review", expanded=False):
+                    for issue in critic_issues:
+                        st.markdown(f"- {issue}")
 
         st.divider()
 

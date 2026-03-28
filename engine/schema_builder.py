@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import io
 import logging
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -73,6 +74,23 @@ def _stringify_nested_value(value: Any) -> str:
     if isinstance(value, (list, dict)):
         return json.dumps(value, ensure_ascii=True, default=str)
     return str(value)
+
+
+def _cell_for_schema_export(value: Any) -> Any:
+    """Convert DataFrame cell values to JSON-serializable primitives."""
+    if isinstance(value, (list, dict)):
+        return _stringify_nested_value(value)
+    if pd.isna(value) and not isinstance(value, (list, dict)):
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, (np.integer, np.floating)):
+        return value.item()
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
 
 
 def _normalise_series_for_hashing(series: pd.Series) -> pd.Series:
@@ -328,11 +346,7 @@ class SchemaBuilder:
             return []
         sample = df.head(n).copy()
         for column in sample.columns:
-            sample[column] = sample[column].apply(
-                lambda value: _stringify_nested_value(value)
-                if isinstance(value, (list, dict))
-                else value
-            )
+            sample[column] = sample[column].apply(_cell_for_schema_export)
         return sample.to_dict(orient="records")
 
     @property

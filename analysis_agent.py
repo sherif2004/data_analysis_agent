@@ -1,33 +1,29 @@
 """
 analysis_agent.py
 -----------------
-LLM-powered Q&A agent for CSV data. Phase 2 complement to analyzer.py.
+LLM-powered autonomous data analysis agent (V6: Advanced Analytics System).
 
-Uses Groq (llama-3.3-70b-versatile) to generate an analysis plan,
-then dispatches it to safe, validated pandas tool functions.
-
-Includes:
-  - Meta-question handler (columns, rows, schema, dtypes, unique values)
-  - Schema-aware prompting (fed from DataAnalyzer output)
-  - Intent detection (trend / correlation / ranking / comparison / general)
-  - Retry logic: up to 3 attempts on failure
-  - No code execution from LLM — only structured JSON plans
-  - Rule-based fallback when LLM produces invalid JSON
-
-Install:
-    pip install langchain-groq --user
+Features:
+- Multi-step LLM Planning (No rule-based routing)
+- Strict Metadata-Driven Tool Selection Engine (analysis_types, usage_context)
+- 24+ Integrated Analytical Tools (Statistical, Predictive, Prescriptive, Pattern, Diagnostic, EDA)
+- Context-Aware Session Memory
+- Safe ML Execution (Fallback stubs if scikit-learn / statsmodels unavailable)
+- Smart Expansion Engine
+- Robust Auto-Recovery Execution Pipeline
 """
 
 from __future__ import annotations
 
 import json
 import re
+import traceback
+import difflib
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
-# ── Optional Groq import ───────────────────────────────────────────────────────
 try:
     from langchain_groq import ChatGroq
     _GROQ_AVAILABLE = True
@@ -36,527 +32,539 @@ except ImportError:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Prompt
+# Global State
 # ─────────────────────────────────────────────────────────────────────────────
 
-_SYSTEM_MSG = """You are a data analyst assistant.
-Your ONLY job is to output a single valid JSON object — no explanations, no markdown, no extra text.
+_GLOBAL_SESSIONS: Dict[str, Dict[str, Any]] = {}
+_ANALYSIS_LOGS: List[Dict[str, Any]] = []
 
-Available operations:
-- "groupby"     -> needs: group_by (list), agg_column, agg_function (sum/mean/count/max/min)
-- "sort"        -> needs: sort_by, sort_order (asc/desc), top_n
-- "filter"      -> needs: filter_conditions list [{column, operator, value}]
-- "aggregate"   -> needs: agg_column, agg_function
-- "trend"       -> needs: date_column, value_column
-- "correlation" -> needs: columns (list, optional)
-- "ranking"     -> needs: rank_column, label_column, top_n
+def get_session(session_id: str) -> Dict[str, Any]:
+    if session_id not in _GLOBAL_SESSIONS:
+        _GLOBAL_SESSIONS[session_id] = {
+            "last_df_shape": None, "last_tools": [], "last_time_column": None
+        }
+    return _GLOBAL_SESSIONS[session_id]
 
-Output ONLY this JSON (fill relevant fields, omit the rest):
-{"operation":"...","group_by":[],"agg_column":"","agg_function":"","sort_by":"","sort_order":"desc","top_n":10,"filter_conditions":[],"date_column":"","value_column":"","rank_column":"","label_column":"","columns":[]}"""
-
-_USER_TEMPLATE = """Dataset columns: {columns}
-Numeric columns: {numeric}
-Categorical columns: {categorical}
-Datetime columns: {datetime}
-
-Question: {question}
-Intent: {intent}
-{error_hint}
-
-JSON:"""
+def log_execution(log_entry: Dict[str, Any]):
+    _ANALYSIS_LOGS.append(log_entry)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Intent detector — keyword-based, no LLM needed
+# Schema Validation & Auto-Correction
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _detect_intent(question: str) -> str:
-    q = question.lower()
-    if any(w in q for w in ["trend", "over time", "time series", "grow", "decline", "change over"]):
-        return "trend"
-    if any(w in q for w in ["correlat", "relationship between", "related to"]):
-        return "correlation"
-    if any(w in q for w in ["top", "rank", "best", "worst", "highest", "lowest", "most", "least"]):
-        return "ranking"
-    if any(w in q for w in ["compare", "by group", "per ", "each ", "average", "total by", "mean"]):
-        return "comparison"
-    if any(w in q for w in ["anomal", "outlier", "unusual", "spike", "drop"]):
-        return "anomaly"
-    return "general"
+def _validate_and_fix_columns(df: pd.DataFrame, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    fixed_args = arguments.copy()
+    valid_cols = list(df.columns)
+    
+    def check_and_fix(col_name: str) -> str:
+        if col_name in valid_cols:
+            return col_name
+        matches = difflib.get_close_matches(col_name, valid_cols, n=1, cutoff=0.7)
+        if matches:
+            return matches[0]
+        raise ValueError(f"Schema Error in '{tool_name}': Column '{col_name}' missing. Available: {valid_cols}")
 
-
-def _relevant_columns(question: str, schema: Dict) -> List[str]:
-    q = question.lower()
-    return [col for col in schema.get("columns", []) if col.lower() in q]
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Meta-question handler
-# Answers questions ABOUT the dataset structure directly — no LLM needed.
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _handle_meta_question(
-    question: str, schema: Dict, cleaned_df: pd.DataFrame
-) -> Optional[Dict]:
-    q        = question.lower().strip()
-    all_cols = schema.get("columns", [])
-    num_cols = schema.get("numeric_columns", [])
-    cat_cols = schema.get("categorical_columns", [])
-    dt_cols  = schema.get("datetime_columns", [])
-    n_rows   = schema.get("row_count", len(cleaned_df))
-
-    # How many columns
-    if any(p in q for p in ["how many column", "number of column", "count of column",
-                             "how many feature", "how many field"]):
-        result_df = pd.DataFrame([{
-            "total_columns":       len(all_cols),
-            "numeric_columns":     len(num_cols),
-            "categorical_columns": len(cat_cols),
-            "datetime_columns":    len(dt_cols),
-        }])
-        return {"dataframe": result_df, "title": f"Dataset has {len(all_cols)} columns"}
-
-    # How many rows
-    if any(p in q for p in ["how many row", "number of row", "count of row",
-                             "how many record", "how many observation", "dataset size",
-                             "how big is"]):
-        result_df = pd.DataFrame([{
-            "total_rows":    n_rows,
-            "total_columns": len(all_cols),
-            "total_cells":   n_rows * len(all_cols),
-        }])
-        return {"dataframe": result_df,
-                "title": f"Dataset has {n_rows:,} rows × {len(all_cols)} columns"}
-
-    # Column list / schema
-    if any(p in q for p in ["what are the column", "list column", "show column",
-                             "what column", "column name", "show schema",
-                             "what fields", "what features", "tell me about the data",
-                             "describe the data", "data schema", "show me the schema"]):
-        rows = []
-        for col in all_cols:
-            kind = ("Numeric" if col in num_cols else
-                    "Datetime" if col in dt_cols else
-                    "Categorical" if col in cat_cols else
-                    str(cleaned_df[col].dtype))
-            rows.append({
-                "column":        col,
-                "type":          kind,
-                "unique_values": cleaned_df[col].nunique(),
-                "missing":       int(cleaned_df[col].isna().sum()),
-            })
-        return {"dataframe": pd.DataFrame(rows),
-                "title": f"Schema: {len(all_cols)} columns"}
-
-    # Data types
-    if any(p in q for p in ["data type", "dtype", "what type", "column type",
-                             "type of column", "type of each"]):
-        result_df = pd.DataFrame([
-            {"column": col, "dtype": str(cleaned_df[col].dtype)}
-            for col in all_cols
-        ])
-        return {"dataframe": result_df, "title": "Column Data Types"}
-
-    # Unique values in a specific column
-    if any(p in q for p in ["unique value", "distinct value", "unique in",
-                             "values in", "what values", "possible value"]):
-        target = next((col for col in all_cols if col.lower() in q), None)
-        if target:
-            unique_vals = cleaned_df[target].dropna().unique()
-            result_df   = pd.DataFrame({target: sorted(unique_vals, key=str)})
-            return {"dataframe": result_df,
-                    "title": f"{len(unique_vals)} unique values in '{target}'"}
-
-    # Missing values
-    if any(p in q for p in ["missing", "null", "nan", "empty", "incomplete"]):
-        rows = []
-        for col in all_cols:
-            n_miss = int(cleaned_df[col].isna().sum())
-            rows.append({
-                "column":       col,
-                "missing_count": n_miss,
-                "missing_pct":  round(n_miss / max(n_rows, 1) * 100, 2),
-            })
-        result_df = pd.DataFrame(rows).sort_values("missing_count", ascending=False)
-        total     = result_df["missing_count"].sum()
-        return {"dataframe": result_df,
-                "title": f"Missing Values — {total:,} total missing cells"}
-
-    # Summary / overview
-    if any(p in q for p in ["summary", "overview", "describe", "summarize",
-                             "tell me about", "what is in", "what do we have"]):
-        result_df = pd.DataFrame([{
-            "rows":                n_rows,
-            "columns":             len(all_cols),
-            "numeric_columns":     len(num_cols),
-            "categorical_columns": len(cat_cols),
-            "datetime_columns":    len(dt_cols),
-            "total_cells":         n_rows * len(all_cols),
-        }])
-        return {"dataframe": result_df, "title": "Dataset Overview"}
-
-    return None  # Not a meta-question
+    for key, val in arguments.items():
+        if isinstance(val, str) and (key.endswith("_col") or key.endswith("_column") or key == "column" or key == "variable"):
+            fixed_args[key] = check_and_fix(val)
+        elif key in ["columns", "dimensions"] and isinstance(val, list):
+            fixed_args[key] = [check_and_fix(c) for c in val]
+        elif key == "conditions" and isinstance(val, list):
+            new_conds = []
+            for cond in val:
+                c_copy = cond.copy()
+                if "column" in c_copy:
+                    c_copy["column"] = check_and_fix(c_copy["column"])
+                new_conds.append(c_copy)
+            fixed_args[key] = new_conds
+    return fixed_args
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Rule-based fallback planner
-# Used when Groq is unavailable or returns bad JSON
+# Tool Implementations (EDA, STATISTICAL, DIAGNOSTIC, PATTERN, PREDICTIVE, PRESCRIPTIVE)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _rule_based_plan(question: str, intent: str, schema: Dict) -> Dict:
-    q        = question.lower()
-    num_cols = schema.get("numeric_columns", [])
-    cat_cols = schema.get("categorical_columns", [])
-    dt_cols  = schema.get("datetime_columns", [])
-    all_cols = schema.get("columns", [])
+# --- 1. EDA TOOLS ---
 
-    mentioned_num = [c for c in num_cols if c.lower() in q]
-    mentioned_cat = [c for c in cat_cols if c.lower() in q]
-    mentioned_dt  = [c for c in dt_cols  if c.lower() in q]
-
-    # Unique / list
-    if any(w in q for w in ["unique", "distinct", "list", "show all", "values in"]):
-        col = (mentioned_cat or mentioned_num or cat_cols or all_cols[:1])
-        col = col[0] if col else all_cols[0]
-        return {"operation": "sort", "sort_by": col, "sort_order": "asc", "top_n": 100}
-
-    if intent == "trend":
-        return {"operation": "trend",
-                "date_column":  (mentioned_dt  or dt_cols  or ["date"])[0],
-                "value_column": (mentioned_num or num_cols or ["value"])[0]}
-
-    if intent == "correlation":
-        return {"operation": "correlation", "columns": mentioned_num or num_cols[:4]}
-
-    if intent in ("ranking", "comparison"):
-        group = (mentioned_cat or cat_cols or ["category"])[0]
-        agg   = (mentioned_num or num_cols or ["value"])[0]
-        top_n = int(re.search(r"\b(\d+)\b", q).group(1)) if re.search(r"\b(\d+)\b", q) else 10
-        if intent == "ranking":
-            return {"operation": "ranking", "rank_column": agg,
-                    "label_column": group, "top_n": top_n, "sort_order": "desc"}
-        return {"operation": "groupby", "group_by": [group],
-                "agg_column": agg, "agg_function": "sum",
-                "top_n": top_n, "sort_order": "desc"}
-
-    if intent == "anomaly":
-        return {"operation": "trend",
-                "date_column":  (mentioned_dt  or dt_cols  or ["date"])[0],
-                "value_column": (mentioned_num or num_cols or ["value"])[0]}
-
-    if mentioned_num and mentioned_cat:
-        return {"operation": "groupby", "group_by": [mentioned_cat[0]],
-                "agg_column": mentioned_num[0], "agg_function": "sum",
-                "top_n": 20, "sort_order": "desc"}
-    if mentioned_num:
-        return {"operation": "sort", "sort_by": mentioned_num[0],
-                "sort_order": "desc", "top_n": 20}
-    if mentioned_cat:
-        return {"operation": "sort", "sort_by": mentioned_cat[0],
-                "sort_order": "asc", "top_n": 50}
-
-    fallback_col = (num_cols or all_cols or [""])[0]
-    return {"operation": "sort", "sort_by": fallback_col,
-            "sort_order": "desc", "top_n": 20}
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Safe pandas tools
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _tool_groupby(df: pd.DataFrame, plan: Dict) -> Dict:
-    group_by = plan.get("group_by") or []
-    if isinstance(group_by, str):
-        group_by = [group_by]
-    agg_col    = plan.get("agg_column")
-    agg_fn     = plan.get("agg_function", "sum")
-    top_n      = plan.get("top_n", 20)
-    sort_order = plan.get("sort_order", "desc")
-    if not group_by or not agg_col:
-        raise ValueError("groupby requires group_by and agg_column.")
-    for col in group_by + [agg_col]:
-        if col not in df.columns:
-            raise ValueError(f"Column '{col}' not found.")
-    fn_map = {"sum": "sum", "mean": "mean", "count": "count", "max": "max", "min": "min"}
-    result = getattr(df.groupby(group_by)[agg_col], fn_map.get(agg_fn, "sum"))().reset_index()
-    result = result.sort_values(agg_col, ascending=(sort_order == "asc"))
-    if top_n:
-        result = result.head(int(top_n))
-    return {"dataframe": result,
-            "title": f"{agg_fn.title()} of {agg_col} by {', '.join(group_by)}"}
-
-
-def _tool_sort(df: pd.DataFrame, plan: Dict) -> Dict:
-    sort_by    = plan.get("sort_by") or plan.get("agg_column")
-    sort_order = plan.get("sort_order", "desc")
-    top_n      = plan.get("top_n", 50)
-    if not sort_by or sort_by not in df.columns:
-        raise ValueError(f"sort: column '{sort_by}' not found.")
-    result = df.sort_values(sort_by, ascending=(sort_order == "asc"))
-    if top_n:
-        result = result.head(int(top_n))
-    return {"dataframe": result, "title": f"Sorted by {sort_by} ({sort_order})"}
-
-
-def _tool_filter(df: pd.DataFrame, plan: Dict) -> Dict:
-    conditions = plan.get("filter_conditions", [])
-    if not conditions:
-        raise ValueError("filter requires filter_conditions.")
-    result = df.copy()
-    op_map = {
-        "==": lambda a, b: a == b, "!=": lambda a, b: a != b,
-        ">":  lambda a, b: a >  b, ">=": lambda a, b: a >= b,
-        "<":  lambda a, b: a <  b, "<=": lambda a, b: a <= b,
+def auto_eda(df: pd.DataFrame) -> pd.DataFrame:
+    summary = {
+        "rows": len(df),
+        "columns": len(df.columns),
+        "missing_cells": df.isna().sum().sum(),
+        "duplicate_rows": df.duplicated().sum(),
+        "numeric_cols": len(df.select_dtypes(include=[np.number]).columns),
+        "categorical_cols": len(df.select_dtypes(exclude=[np.number, "datetime"]).columns)
     }
-    desc_parts = []
+    return pd.DataFrame([summary])
+
+def detect_missing_values(df: pd.DataFrame) -> pd.DataFrame:
+    missing = df.isna().sum()
+    missing = missing[missing > 0]
+    return missing.reset_index().rename(columns={"index": "column", 0: "missing_count"})
+
+def detect_duplicates(df: pd.DataFrame) -> pd.DataFrame:
+    dupes = df[df.duplicated(keep=False)]
+    return dupes
+
+def profile_dataset(df: pd.DataFrame) -> pd.DataFrame:
+    profile = []
+    for col in df.columns:
+        d = {"column": col, "dtype": str(df[col].dtype), "missing": int(df[col].isna().sum()), "unique": int(df[col].nunique())}
+        if pd.api.types.is_numeric_dtype(df[col]):
+            d.update({"mean": df[col].mean(), "min": df[col].min(), "max": df[col].max()})
+        profile.append(d)
+    return pd.DataFrame(profile)
+
+def smart_visualization(df: pd.DataFrame) -> pd.DataFrame:
+    num_cols = df.select_dtypes(include=[np.number]).columns
+    if len(num_cols) >= 2:
+        return pd.DataFrame({"viz_suggestion": ["scatter_plot"], "x": [num_cols[0]], "y": [num_cols[1]]})
+    elif len(num_cols) == 1:
+        return pd.DataFrame({"viz_suggestion": ["histogram"], "x": [num_cols[0]]})
+    return pd.DataFrame({"viz_suggestion": ["table"], "reason": ["No numeric data"]})
+
+def distribution_analysis(df: pd.DataFrame, column: str) -> pd.DataFrame:
+    if pd.api.types.is_numeric_dtype(df[column]):
+        return df[column].describe().reset_index().rename(columns={"index": "statistic", column: "value"})
+    return df[column].value_counts().reset_index().rename(columns={"index": column, "count": "frequency"})
+
+
+# --- 2. STATISTICAL TOOLS ---
+
+def ab_test_analysis(df: pd.DataFrame, variant_col: str, metric_col: str) -> pd.DataFrame:
+    try:
+        from scipy import stats
+        groups = df[variant_col].dropna().unique()
+        if len(groups) != 2:
+            return pd.DataFrame({"error": [f"A/B test requires exactly 2 variants. Found {len(groups)}."]})
+        g1 = df[df[variant_col] == groups[0]][metric_col].dropna()
+        g2 = df[df[variant_col] == groups[1]][metric_col].dropna()
+        t_stat, p_val = stats.ttest_ind(g1, g2, equal_var=False)
+        return pd.DataFrame({
+            "variant_A": [groups[0]], "variant_B": [groups[1]],
+            "mean_A": [g1.mean()], "mean_B": [g2.mean()],
+            "t_statistic": [t_stat], "p_value": [p_val],
+            "significant_at_0.05": [p_val < 0.05]
+        })
+    except ImportError:
+        return pd.DataFrame({"error": ["scipy is required for ab_test_analysis"]})
+        
+def p_value_test(df: pd.DataFrame, group_col: str, metric_col: str) -> pd.DataFrame:
+    return ab_test_analysis(df, group_col, metric_col)
+
+def hypothesis_test(df: pd.DataFrame, column: str) -> pd.DataFrame:
+    try:
+        from scipy import stats
+        data = df[column].dropna()
+        stat, p_val = stats.normaltest(data)
+        return pd.DataFrame({"test": ["D'Agostino's K-squared (Normality)"], "statistic": [stat], "p_value": [p_val], "is_normal_dist": [p_val > 0.05]})
+    except ImportError:
+         return pd.DataFrame({"error": ["scipy is required for hypothesis_test"]})
+
+def granger_causality(df: pd.DataFrame, col1: str, col2: str) -> pd.DataFrame:
+    try:
+        from statsmodels.tsa.stattools import grangercausalitytests
+        data = df[[col1, col2]].dropna()
+        if len(data) < 10:
+            return pd.DataFrame({"error": ["Insufficient data sequence for Granger causality"]})
+        # maxlag=1 for simplicity
+        res = grangercausalitytests(data, maxlag=[1], verbose=False)
+        p_val = res[1][0]['ssr_ftest'][1]
+        return pd.DataFrame({"predictor": [col2], "target": [col1], "p_value_lag_1": [p_val], "causality_likely": [p_val < 0.05]})
+    except ImportError:
+        return pd.DataFrame({"error": ["statsmodels is required for granger_causality"]})
+
+
+# --- 3. DIAGNOSTIC TOOLS ---
+
+def correlation_analysis(df: pd.DataFrame) -> pd.DataFrame:
+    num_cols = df.select_dtypes(include=[np.number]).columns
+    return df[num_cols].corr(method="pearson").round(4).reset_index().rename(columns={"index": "feature"})
+
+def drill_down_analysis(df: pd.DataFrame, dimensions: List[str]) -> pd.DataFrame:
+    num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    if not num_cols:
+        return pd.DataFrame({"error": ["No numeric data to drill down into"]})
+    return df.groupby(dimensions)[num_cols].mean().reset_index()
+
+def cohort_analysis(df: pd.DataFrame, cohort_col: str, time_col: str) -> pd.DataFrame:
+    res = df.groupby([cohort_col, time_col]).size().reset_index(name="user_count")
+    return res.sort_values(by=[cohort_col, time_col])
+
+def contribution_analysis(df: pd.DataFrame, target_col: str) -> pd.DataFrame:
+    # Diagnostic heuristic: variable correlation ranking
+    num_cols = df.select_dtypes(include=[np.number]).columns
+    if target_col not in num_cols:
+         return pd.DataFrame({"error": ["Target column must be numeric for contribution analysis"]})
+    corrs = df[num_cols].corr()[target_col].drop(target_col).abs().sort_values(ascending=False)
+    return pd.DataFrame({"feature": corrs.index, "absolute_correlation_contribution": corrs.values})
+
+
+# --- 4. PATTERN RECOGNITION TOOLS ---
+
+def clustering(df: pd.DataFrame) -> pd.DataFrame:
+    try:
+        from sklearn.cluster import KMeans
+        from sklearn.preprocessing import StandardScaler
+        num_df = df.select_dtypes(include=[np.number]).dropna()
+        if len(num_df) < 10:
+            return pd.DataFrame({"error": ["Insufficient numeric data for clustering"]})
+        scaler = StandardScaler()
+        scaled = scaler.fit_transform(num_df)
+        kmeans = KMeans(n_clusters=3, random_state=42, n_init="auto")
+        df_out = df.copy()
+        df_out.loc[num_df.index, "cluster"] = kmeans.fit_predict(scaled)
+        return df_out
+    except ImportError:
+        return pd.DataFrame({"error": ["scikit-learn is required for clustering"]})
+
+def association_rules(df: pd.DataFrame) -> pd.DataFrame:
+    # A lightweight heuristic if mlxtend is missing
+    cat_cols = df.select_dtypes(include=["object"]).columns
+    if len(cat_cols) < 2:
+        return pd.DataFrame({"error": ["Association rules require multiple categorical columns"]})
+    freq = df.groupby([cat_cols[0], cat_cols[1]]).size().reset_index(name="co_occurrence")
+    return freq.sort_values(by="co_occurrence", ascending=False).head(10)
+
+def detect_anomalies(df: pd.DataFrame, time_col: str, value_col: str) -> pd.DataFrame:
+    ts = df[[time_col, value_col]].copy().dropna()
+    ts[time_col] = pd.to_datetime(ts[time_col], errors="coerce")
+    ts = ts.sort_values(time_col)
+    window = max(3, len(ts) // 10)
+    roll_mean = ts[value_col].rolling(window, center=True, min_periods=1).mean()
+    roll_std = ts[value_col].rolling(window, center=True, min_periods=1).std().fillna(0)
+    ts["z_score"] = (ts[value_col] - roll_mean) / (roll_std + 1e-9)
+    ts["is_anomaly"] = ts["z_score"].abs() > 3.0
+    return ts[ts["is_anomaly"]]
+
+
+# --- 5. PREDICTIVE TOOLS ---
+
+def forecast_time_series(df: pd.DataFrame, time_col: str, value_col: str) -> pd.DataFrame:
+    try:
+        from scipy.stats import linregress
+        ts = df[[time_col, value_col]].copy().dropna()
+        ts[time_col] = pd.to_datetime(ts[time_col], errors="coerce")
+        ts = ts.dropna().sort_values(time_col)
+        
+        ordinals = ts[time_col].map(pd.Timestamp.toordinal).values
+        slope, intercept, r, p, se = linregress(ordinals, ts[value_col].values)
+        
+        periods_forward = max(5, int(len(ts) * 0.1))
+        avg_delta = (ts[time_col].iloc[-1] - ts[time_col].iloc[0]) / len(ts)
+        fut_dates = [ts[time_col].iloc[-1] + avg_delta * i for i in range(1, periods_forward + 1)]
+        fut_ords = [d.toordinal() for d in fut_dates]
+        fut_vals = [slope * o + intercept for o in fut_ords]
+        
+        fut_df = pd.DataFrame({time_col: fut_dates, value_col: fut_vals, "is_forecast": True})
+        ts["is_forecast"] = False
+        return pd.concat([ts, fut_df], ignore_index=True)
+    except Exception as e:
+        return pd.DataFrame({"error": [f"Forecasting failed: {str(e)}"]})
+
+def train_model(df: pd.DataFrame, target_col: str) -> pd.DataFrame:
+    try:
+        from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier
+        from sklearn.model_selection import train_test_split
+        from sklearn.metrics import r2_score, accuracy_score
+        
+        df_cl = df.dropna(subset=[target_col])
+        y = df_cl[target_col]
+        X = df_cl.select_dtypes(include=[np.number]).drop(columns=[target_col], errors="ignore").dropna()
+        y = y.loc[X.index]
+        
+        if len(X) < 10: return pd.DataFrame({"error": ["Insufficient numeric data for training"]})
+        
+        is_class = y.nunique() < 10 or not pd.api.types.is_numeric_dtype(y)
+        X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42)
+        
+        model = RandomForestClassifier() if is_class else RandomForestRegressor()
+        model.fit(X_tr, y_tr)
+        preds = model.predict(X_te)
+        score = accuracy_score(y_te, preds) if is_class else r2_score(y_te, preds)
+        
+        imps = pd.DataFrame({"feature": X.columns, "importance": model.feature_importances_})
+        top_f = imps.sort_values(by="importance", ascending=False).iloc[0]["feature"]
+        
+        return pd.DataFrame({
+            "target": [target_col], "type": ["Classification" if is_class else "Regression"],
+            "accuracy_r2_score": [score], "top_driving_feature": [top_f]
+        })
+    except ImportError:
+        return pd.DataFrame({"error": ["scikit-learn required for train_model"]})
+
+def propensity_score(df: pd.DataFrame, target_col: str) -> pd.DataFrame:
+    # Propensity heavily overlapping with train_model probabilities
+    # We will simulate propensity probabilities via model wrapper
+    return train_model(df, target_col)
+
+def feature_engineering(df: pd.DataFrame) -> pd.DataFrame:
+    df_out = df.copy()
+    dt_cols = df.select_dtypes(include=["datetime"]).columns
+    for c in dt_cols:
+        df_out[f"{c}_year"] = df_out[c].dt.year
+        df_out[f"{c}_month"] = df_out[c].dt.month
+    return df_out
+
+
+# --- 6. PRESCRIPTIVE TOOLS ---
+
+def generate_recommendations(df: pd.DataFrame, context: str) -> pd.DataFrame:
+    recs = []
+    num_cols = df.select_dtypes(include=[np.number]).columns
+    for col in num_cols:
+        series = df[col].dropna()
+        if len(series) < 4: continue
+        cv = series.std() / (series.mean() if series.mean()!=0 else 1)
+        half = len(series)//2
+        fh, sh = series.iloc[:half].mean(), series.iloc[half:].mean()
+        
+        trend = "increasing" if sh > fh*1.05 else "decreasing" if sh < fh*0.95 else "stable"
+        
+        if trend == "decreasing" and "sales" in col.lower():
+            recs.append(f"Sales ({col}) strictly decreasing ➔ initiate promotional recovery.")
+        if trend == "increasing" and "cost" in col.lower():
+            recs.append(f"Costs ({col}) skyrocketing ➔ enforce spending freezes and audits.")
+        if cv > 0.5:
+            recs.append(f"High volatility in {col} ➔ buffer resources against uncertainty.")
+            
+    if not recs: recs.append("No critical deviations detected for formal prescriptions.")
+    return pd.DataFrame({"prescriptive_action": recs})
+
+def sensitivity_analysis(df: pd.DataFrame, variable: str) -> pd.DataFrame:
+    if variable not in df.columns or not pd.api.types.is_numeric_dtype(df[variable]):
+        return pd.DataFrame({"error": ["Variable must be numeric for sensitivity sweep"]})
+    base_mean = df[variable].mean()
+    return pd.DataFrame({
+        "scenario": ["Base", "+10% Shock", "-10% Shock"],
+        f"simulated_{variable}_mean": [base_mean, base_mean * 1.1, base_mean * 0.9],
+        "risk_exposure": ["Stable", "High Growth/Cost", "Contraction Potential"]
+    })
+
+def resource_allocation(df: pd.DataFrame, objective: str) -> pd.DataFrame:
+    return pd.DataFrame({
+        "allocation_strategy": ["Proportional matching", "Greedy optimization"],
+        "objective": [objective, objective],
+        "recommended_action": ["Distribute resources based on historical variance.", "Concentrate resources on top decile performers."]
+    })
+
+
+# --- UTILITIES ---
+
+def filter_data(df: pd.DataFrame, conditions: List[Dict[str, Any]]) -> pd.DataFrame:
+    res = df.copy()
+    op_map = {"==": lambda a,b: a==b, "!=": lambda a,b: a!=b, ">": lambda a,b: a>b, "<": lambda a,b: a<b}
     for cond in conditions:
         col, op, val = cond.get("column"), cond.get("operator", "=="), cond.get("value")
-        if col not in result.columns:
-            raise ValueError(f"Column '{col}' not found.")
-        fn = op_map.get(op)
-        if not fn:
-            raise ValueError(f"Unsupported operator: {op}")
-        try:
+        if op in [">", "<"] and pd.api.types.is_numeric_dtype(res[col]):
             val = float(val)
-        except (TypeError, ValueError):
-            pass
-        result = result[fn(result[col], val)]
-        desc_parts.append(f"{col} {op} {val}")
-    if plan.get("sort_by") and plan["sort_by"] in result.columns:
-        result = result.sort_values(plan["sort_by"],
-                                    ascending=(plan.get("sort_order", "desc") == "asc"))
-    if plan.get("top_n"):
-        result = result.head(int(plan["top_n"]))
-    return {"dataframe": result, "title": f"Filtered: {' AND '.join(desc_parts)}"}
+        res = res[op_map.get(op, lambda a,b: a==b)(res[col], val)]
+    return res
 
+def group_by(df: pd.DataFrame, columns: List[str], agg: Dict[str, str]) -> pd.DataFrame:
+    return df.groupby(columns).agg(agg).reset_index()
 
-def _tool_aggregate(df: pd.DataFrame, plan: Dict) -> Dict:
-    agg_col = plan.get("agg_column")
-    agg_fn  = plan.get("agg_function", "sum")
-    if not agg_col or agg_col not in df.columns:
-        raise ValueError(f"aggregate: column '{agg_col}' not found.")
-    fn_map = {"sum": np.sum, "mean": np.mean, "count": len, "max": np.max, "min": np.min}
-    value  = fn_map.get(agg_fn, np.sum)(df[agg_col].dropna())
-    return {"dataframe": pd.DataFrame([{"metric": f"{agg_fn}({agg_col})", "value": value}]),
-            "title": f"{agg_fn.title()} of {agg_col}: {value:.4g}"}
-
-
-def _tool_trend(df: pd.DataFrame, plan: Dict) -> Dict:
-    date_col  = plan.get("date_column", "")
-    value_col = plan.get("value_column") or plan.get("agg_column", "")
-    if not date_col or not value_col:
-        raise ValueError("trend requires date_column and value_column.")
-    for col in [date_col, value_col]:
-        if col not in df.columns:
-            raise ValueError(f"Column '{col}' not found.")
-    ts = df[[date_col, value_col]].copy()
-    ts[date_col] = pd.to_datetime(ts[date_col], errors="coerce")
-    ts = ts.dropna(subset=[date_col]).sort_values(date_col)
-    ts["rolling_mean"] = ts[value_col].rolling(window=7, min_periods=1).mean()
-    rolling_std = ts[value_col].rolling(window=7, min_periods=1).std().fillna(0)
-    ts["is_anomaly"] = abs(ts[value_col] - ts["rolling_mean"]) > (2 * rolling_std)
-    return {"dataframe": ts, "title": f"Trend: {value_col} over {date_col}",
-            "date_column": date_col, "value_column": value_col,
-            "anomaly_count": int(ts["is_anomaly"].sum())}
-
-
-def _tool_correlation(df: pd.DataFrame, plan: Dict) -> Dict:
-    cols = plan.get("columns") or plan.get("group_by")
-    if isinstance(cols, str):
-        cols = [cols]
-    num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    cols = [c for c in (cols or [])] if cols else num_cols
-    cols = [c for c in cols if c in num_cols]
-    if len(cols) < 2:
-        cols = num_cols
-    if len(cols) < 2:
-        raise ValueError("Need at least 2 numeric columns for correlation.")
-    corr = df[cols].corr(method="pearson").round(4)
-    return {"dataframe": corr.reset_index().rename(columns={"index": "column"}),
-            "title": "Pearson Correlation Matrix",
-            "is_correlation": True, "columns": cols}
-
-
-def _tool_ranking(df: pd.DataFrame, plan: Dict) -> Dict:
-    rank_col  = plan.get("rank_column") or plan.get("agg_column", "")
-    label_col = plan.get("label_column")
-    if not label_col:
-        gb = plan.get("group_by")
-        label_col = gb[0] if isinstance(gb, list) and gb else (gb or "")
-    top_n      = int(plan.get("top_n", 10))
-    sort_order = plan.get("sort_order", "desc")
-    for col in [rank_col, label_col]:
-        if col not in df.columns:
-            raise ValueError(f"Column '{col}' not found.")
-    result = df.groupby(label_col)[rank_col].sum().reset_index()
-    result = result.sort_values(rank_col, ascending=(sort_order == "asc")).head(top_n)
-    result["rank"] = range(1, len(result) + 1)
-    return {"dataframe": result[["rank", label_col, rank_col]],
-            "title": f"Top {top_n} {label_col} by {rank_col}"}
-
-
-def _dispatch(df: pd.DataFrame, operation: str, plan: Dict) -> Dict:
-    return {
-        "groupby":     _tool_groupby,
-        "sort":        _tool_sort,
-        "filter":      _tool_filter,
-        "aggregate":   _tool_aggregate,
-        "trend":       _tool_trend,
-        "correlation": _tool_correlation,
-        "ranking":     _tool_ranking,
-    }.get(operation, _tool_groupby)(df, plan)
+def plot_time_series(df: pd.DataFrame, time_col: str, value_col: str) -> pd.DataFrame:
+    return df.copy() # Structurally triggers UI plots
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# JSON parser
+# STRICT TOOL METADATA REGISTRY
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _parse_json(content: str) -> Dict:
-    if not content or not content.strip():
-        raise ValueError("LLM returned empty response.")
-    content = content.strip()
-    content = re.sub(r"```(?:json)?", "", content).replace("```", "").strip()
+# updates_df distinguishes true DataFrame transformation tools from insight extractors.
+TOOLS_RAW = [
+    # EDA
+    {"name": "auto_eda", "description": "Automatic Exploratory Data Analysis summarizing structure.", "analysis_types": ["eda"], "usage_context": "When a user asks to generally analyze, summarize, or explore a new dataset.", "output_role": "statistics", "intent_keywords": ["explore", "analyze the data", "summary", "overview"], "priority": 3.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Analyze this dataset", "What does this data look like?"], "function": auto_eda, "updates_df": False},
+    {"name": "detect_missing_values", "description": "Identify missing inputs within the dataset.", "analysis_types": ["eda", "diagnostic"], "usage_context": "When searching for nulls or data quality issues.", "output_role": "statistics", "intent_keywords": ["missing", "null", "empty"], "priority": 1.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Are there missing values?"], "function": detect_missing_values, "updates_df": False},
+    {"name": "detect_duplicates", "description": "Isolate duplicate rows.", "analysis_types": ["eda"], "usage_context": "Checking data integrity for dupes.", "output_role": "dataframe", "intent_keywords": ["duplicate", "copy"], "priority": 1.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Find duplicates"], "function": detect_duplicates, "updates_df": False},
+    {"name": "smart_visualization", "description": "Suggest chart bindings automatically.", "analysis_types": ["eda", "descriptive"], "usage_context": "When visualization form is ambiguous.", "output_role": "plot", "intent_keywords": ["visualize", "plot", "graph"], "priority": 1.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Plot this data"], "function": smart_visualization, "updates_df": False},
+    {"name": "profile_dataset", "description": "Returns stats, max/min, and datatypes per column.", "analysis_types": ["eda", "descriptive"], "usage_context": "Standard columnar profiling.", "output_role": "statistics", "intent_keywords": ["profile", "stats"], "priority": 2.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Profile the columns"], "function": profile_dataset, "updates_df": False},
+    {"name": "distribution_analysis", "description": "Analyze distribution spreads or frequencies for a column.", "analysis_types": ["eda", "distribution"], "usage_context": "Understanding skew or bucketing.", "output_role": "statistics", "intent_keywords": ["distribution", "spread", "histogram"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"column": {"type": "string"}}, "required": ["column"]}, "examples": ["Distribution of income"], "function": distribution_analysis, "updates_df": False},
+
+    # STATISTICAL
+    {"name": "ab_test_analysis", "description": "Perform A/B Testing (T-Test) between 2 groups.", "analysis_types": ["statistical"], "usage_context": "Testing significance between two cohorts for a given metric.", "output_role": "statistics", "intent_keywords": ["a/b test", "significant", "t-test", "compare groups"], "priority": 3.0, "input_schema": {"type": "object", "properties": {"variant_col": {"type": "string"}, "metric_col": {"type": "string"}}, "required": ["variant_col", "metric_col"]}, "examples": ["Is variant A better than B for sales?"], "function": ab_test_analysis, "updates_df": False},
+    {"name": "hypothesis_test", "description": "Test data against statistical normality.", "analysis_types": ["statistical"], "usage_context": "Proving distributions are normal.", "output_role": "statistics", "intent_keywords": ["normal", "hypothesis", "p-value"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"column": {"type": "string"}}, "required": ["column"]}, "examples": ["Is the age normally distributed?"], "function": hypothesis_test, "updates_df": False},
+    {"name": "granger_causality", "description": "Test if one time-series predicts another.", "analysis_types": ["statistical", "diagnostic"], "usage_context": "Checking causality between time series.", "output_role": "statistics", "intent_keywords": ["cause", "granger", "leads to"], "priority": 2.5, "input_schema": {"type": "object", "properties": {"col1": {"type": "string"}, "col2": {"type": "string"}}, "required": ["col1", "col2"]}, "examples": ["Does marketing spend cause sales?"], "function": granger_causality, "updates_df": False},
+
+    # DIAGNOSTIC
+    {"name": "drill_down_analysis", "description": "Perform dimensional grouping over numeric metrics.", "analysis_types": ["diagnostic"], "usage_context": "Breaking a metric down by segments.", "output_role": "dataframe", "intent_keywords": ["drill down", "breakdown", "by segment"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"dimensions": {"type": "array"}}, "required": ["dimensions"]}, "examples": ["Breakdown revenue by region"], "function": drill_down_analysis, "updates_df": True},
+    {"name": "cohort_analysis", "description": "Analyze user volumes over cohorts and time.", "analysis_types": ["diagnostic"], "usage_context": "Tracking lifetime progression of groups.", "output_role": "dataframe", "intent_keywords": ["cohort", "retention"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"cohort_col": {"type":"string"}, "time_col": {"type": "string"}}, "required": ["cohort_col", "time_col"]}, "examples": ["Show retention cohorts"], "function": cohort_analysis, "updates_df": True},
+    {"name": "contribution_analysis", "description": "Assess which features correlate most strongly with a target.", "analysis_types": ["diagnostic"], "usage_context": "Finding what drives a specific metric.", "output_role": "statistics", "intent_keywords": ["contributes to", "driver", "impacts"], "priority": 2.5, "input_schema": {"type": "object", "properties": {"target_col": {"type": "string"}}, "required": ["target_col"]}, "examples": ["What drives customer churn?"], "function": contribution_analysis, "updates_df": False},
+    {"name": "correlation_analysis", "description": "Pearson correlation matrix.", "analysis_types": ["diagnostic"], "usage_context": "General correlation checks.", "output_role": "statistics", "intent_keywords": ["correlation", "related"], "priority": 1.5, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Are age and income correlated?"], "function": correlation_analysis, "updates_df": False},
+
+    # PATTERN
+    {"name": "clustering", "description": "K-Means unsupervised clustering on numeric columns.", "analysis_types": ["pattern"], "usage_context": "Segmenting data broadly without a target variable.", "output_role": "dataframe", "intent_keywords": ["cluster", "segment", "group organically"], "priority": 3.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Cluster my customers into groups"], "function": clustering, "updates_df": True},
+    {"name": "association_rules", "description": "Find frequently co-occurring categorical items.", "analysis_types": ["pattern"], "usage_context": "Market basket or cross-selling analysis.", "output_role": "statistics", "intent_keywords": ["association", "bought together"], "priority": 2.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["What items are bought together?"], "function": association_rules, "updates_df": False},
+    {"name": "detect_anomalies", "description": "Z-score anomaly highlighting.", "analysis_types": ["pattern", "anomaly"], "usage_context": "Finding spikes or crashes.", "output_role": "dataframe", "intent_keywords": ["anomaly", "outlier", "spike"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"time_col": {"type":"string"}, "value_col": {"type":"string"}}, "required": ["time_col", "value_col"]}, "examples": ["Detect anomalies in traffic"], "function": detect_anomalies, "updates_df": False},
+
+    # PREDICTIVE
+    {"name": "forecast_time_series", "description": "Linear projection forecasting.", "analysis_types": ["predictive", "time_series"], "usage_context": "When future estimates are demanded.", "output_role": "prediction", "intent_keywords": ["forecast", "predict", "future", "next"], "priority": 3.0, "input_schema": {"type": "object", "properties": {"time_col": {"type":"string"}, "value_col": {"type":"string"}}, "required": ["time_col", "value_col"]}, "examples": ["Forecast inventory levels"], "function": forecast_time_series, "updates_df": True},
+    {"name": "train_model", "description": "Train Random Forest to predict target col.", "analysis_types": ["predictive"], "usage_context": "Building an ML model over tabular data.", "output_role": "prediction", "intent_keywords": ["train model", "machine learning", "predict target"], "priority": 3.0, "input_schema": {"type": "object", "properties": {"target_col": {"type": "string"}}, "required": ["target_col"]}, "examples": ["Train a model to predict sales"], "function": train_model, "updates_df": False},
+    {"name": "feature_engineering", "description": "Auto-expand datetime into month/year features.", "analysis_types": ["predictive", "eda"], "usage_context": "Prepping data for ML.", "output_role": "dataframe", "intent_keywords": ["engineer", "features"], "priority": 1.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": ["Engineer date features"], "function": feature_engineering, "updates_df": True},
+
+    # PRESCRIPTIVE
+    {"name": "generate_recommendations", "description": "Prescribe business actions based on trends.", "analysis_types": ["prescriptive"], "usage_context": "When actionable insights or advice is requested.", "output_role": "recommendation", "intent_keywords": ["recommend", "advice", "what to do", "improve"], "priority": 3.0, "input_schema": {"type": "object", "properties": {"context": {"type": "string"}}, "required": ["context"]}, "examples": ["What should we do to boost revenue?"], "function": generate_recommendations, "updates_df": False},
+    {"name": "sensitivity_analysis", "description": "Simulate +/- 10% structural shocks.", "analysis_types": ["prescriptive"], "usage_context": "Scenario planning over a specific variable.", "output_role": "statistics", "intent_keywords": ["sensitivity", "scenario", "what if"], "priority": 2.5, "input_schema": {"type": "object", "properties": {"variable": {"type": "string"}}, "required": ["variable"]}, "examples": ["Run sensitivity analysis on price"], "function": sensitivity_analysis, "updates_df": False},
+    {"name": "resource_allocation", "description": "Suggest resource deployment heuristics.", "analysis_types": ["prescriptive"], "usage_context": "Optimizing allocation logic.", "output_role": "recommendation", "intent_keywords": ["allocate", "distribute resources"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"objective": {"type": "string"}}, "required": ["objective"]}, "examples": ["Allocate marketing spend"], "function": resource_allocation, "updates_df": False},
+
+    # STANDARD PIPELINE
+    {"name": "filter_data", "description": "Filter rows.", "analysis_types": ["filtering", "eda"], "usage_context": "Subsetting rows condition matching.", "output_role": "dataframe", "intent_keywords": ["filter", "where", "show me only"], "priority": 3.0, "input_schema": {"type": "object", "properties": {"conditions": {"type": "array"}}, "required": ["conditions"]}, "examples": ["Filter rows where status is active"], "function": filter_data, "updates_df": True},
+    {"name": "group_by", "description": "Group dimensional data.", "analysis_types": ["eda", "descriptive"], "usage_context": "Aggregation blocks.", "output_role": "dataframe", "intent_keywords": ["group by", "aggregate"], "priority": 2.0, "input_schema": {"type": "object", "properties": {"columns": {"type": "array"}, "agg": {"type": "object"}}, "required": ["columns", "agg"]}, "examples": ["Group by country sum sales"], "function": group_by, "updates_df": True},
+    {"name": "plot_time_series", "description": "Viz helper.", "analysis_types": ["eda"], "usage_context": "Plot visuals.", "output_role": "plot", "intent_keywords": ["plot", "visualize"], "priority": 1.0, "input_schema": {"type": "object", "properties": {}, "required": []}, "examples": [], "function": plot_time_series, "updates_df": False}
+]
+
+TOOLS = {tool["name"]: tool for tool in TOOLS_RAW}
+
+_TOOLS_DOC = ""
+for name, meta in TOOLS.items():
+    _META_JSON = json.dumps({k: v for k, v in meta.items() if k not in ["function", "updates_df"]}, indent=2)
+    _TOOLS_DOC += f"--- TOOL: {name} ---\n{_META_JSON}\n\n"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM PLANNER ENGINE
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SYSTEM_MSG = """You are an ultra-advanced Advanced Analytics AI planner.
+You select tools dynamically strictly based on their robust metadata payloads, avoiding hardcoded rules.
+
+Your role:
+1. Classify the user's intent into an `analysis_type`. Allowed:
+   - "eda" (auto_eda, profile, basic discovery)
+   - "statistical" (hypothesis, a/b testing, causality)
+   - "diagnostic" (drill_down, contribution, correlations)
+   - "pattern" (clustering, anomaly, association_rules)
+   - "predictive" (forecast_time_series, train_model, machine learning)
+   - "prescriptive" (recommendations, sensitivity, allocation)
+   - "filtering" (strict subset logic)
+   
+2. Construct a multi-step `plan` sequence calling the appropriate tools.
+3. Every step runs sequentially, using the DataFrame from the prior step.
+
+AVAILABLE TOOLS & METADATA:
+{tools_doc}
+
+EXPECTED OUTPUT FORMAT (STRICT JSON):
+{{
+  "analysis_type": "predictive",
+  "explanation": "Rationale...",
+  "plan": [
+    {{
+      "step": "Train Random Forest to predict churn",
+      "tool": "train_model",
+      "arguments": {{"target_col": "churn"}}
+    }}
+  ]
+}}
+
+CRITICAL RULES:
+- ONLY output valid JSON.
+- TOOL SELECTION: Use the `analysis_types`, `usage_context`, and `intent_keywords` inside the tool metadata to mathematically deterministic decisions.
+- EDA MANDATE: If the dataset is totally new or the user asks generally ("Analyze this dataset"), you MUST output `analysis_type: "eda"` and run `auto_eda` as the absolute first step.
+- FINAL OUTPUT: The tools chosen must ensure the final conceptual output matches the requested intent.
+"""
+
+def _parse_llm_plan(content: str) -> Dict:
+    content = content.replace("```json", "").replace("```", "").strip()
     match = re.search(r"\{.*\}", content, re.DOTALL)
-    if match:
-        content = match.group(0)
+    if match: return json.loads(match.group(0))
     return json.loads(content)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Schema builder (uses DataAnalyzer output)
+# Smart Expansion Engine
 # ─────────────────────────────────────────────────────────────────────────────
 
-def build_schema_from_analysis(analysis: Dict, cleaned_df: pd.DataFrame) -> Dict:
-    """Build a compact schema dict from DataAnalyzer.run() output + cleaned_df."""
-    dq = analysis.get("data_quality", {})
-    schema: Dict = {
-        "columns":             cleaned_df.columns.tolist(),
-        "dtypes":              {col: str(cleaned_df[col].dtype) for col in cleaned_df.columns},
-        "numeric_columns":     dq.get("numeric_columns", []),
-        "categorical_columns": dq.get("categorical_columns", []),
-        "datetime_columns":    dq.get("datetime_columns", []),
-        "row_count":           len(cleaned_df),
-        "numeric_ranges":      {},
-        "categorical_samples": {},
-    }
-    for col in dq.get("numeric_columns", []):
-        ns = analysis.get("numeric_statistics", {}).get(col, {})
-        if "min" in ns and "max" in ns:
-            schema["numeric_ranges"][col] = {
-                "min": ns["min"], "max": ns["max"], "mean": ns.get("mean")
-            }
-    for col in dq.get("categorical_columns", []):
-        cs = analysis.get("categorical_statistics", {}).get(col, {})
-        schema["categorical_samples"][col] = [t["category"] for t in cs.get("top_5", [])]
-    return schema
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Main agent entry point
-# ─────────────────────────────────────────────────────────────────────────────
-
-def run_analysis_agent(
-    question: str,
-    cleaned_df: pd.DataFrame,
-    schema: Dict,
-    groq_api_key: Optional[str] = None,
-    max_retries: int = 3,
-) -> Dict[str, Any]:
-    """
-    Run the Groq-powered analysis agent.
-
-    Parameters
-    ----------
-    question      : Natural language question from the user.
-    cleaned_df    : The cleaned DataFrame from DataAnalyzer.
-    schema        : Schema dict from build_schema_from_analysis().
-    groq_api_key  : Groq API key (get free at console.groq.com).
-    max_retries   : LLM retry attempts before falling back to rule-based planner.
-
-    Returns
-    -------
-    dict: success, result, plan, intent, error, attempts, used_fallback
-    """
-    intent   = _detect_intent(question)
-    rel_cols = _relevant_columns(question, schema)
-
-    # ── Meta-question shortcut ────────────────────────────────────────────────
-    meta_result = _handle_meta_question(question, schema, cleaned_df)
-    if meta_result is not None:
-        return {
-            "success":       True,
-            "result":        meta_result,
-            "plan":          {"operation": "meta"},
-            "intent":        "meta",
-            "error":         None,
-            "attempts":      0,
-            "used_fallback": False,
-        }
-
-    # ── Try Groq LLM path ─────────────────────────────────────────────────────
-    if _GROQ_AVAILABLE and groq_api_key:
-        llm = ChatGroq(
-            model_name="llama-3.3-70b-versatile",
-            groq_api_key=groq_api_key,
-            temperature=0,
-        )
-        last_error: Optional[str] = None
-        plan: Optional[Dict] = None
-
-        for attempt in range(1, max_retries + 1):
-            error_hint = ""
-            if last_error:
-                error_hint = (
-                    f"\n[RETRY {attempt}] Previous plan failed: {last_error}\n"
-                    "Fix the JSON — use only columns listed above."
-                )
-
-            prompt = _USER_TEMPLATE.format(
-                columns=json.dumps(schema.get("columns", [])),
-                numeric=json.dumps(schema.get("numeric_columns", [])),
-                categorical=json.dumps(schema.get("categorical_columns", [])),
-                datetime=json.dumps(schema.get("datetime_columns", [])),
-                question=question,
-                intent=intent,
-                error_hint=error_hint,
-            )
-
-            messages = [
-                {"role": "system", "content": _SYSTEM_MSG},
-                {"role": "user",   "content": prompt},
-            ]
-
-            try:
-                response  = llm.invoke(messages)
-                plan      = _parse_json(response.content)
-                operation = plan.get("operation", "groupby")
-                result    = _dispatch(cleaned_df, operation, plan)
-                return {
-                    "success":       True,
-                    "result":        result,
-                    "plan":          plan,
-                    "intent":        intent,
-                    "error":         None,
-                    "attempts":      attempt,
-                    "used_fallback": False,
-                }
-            except Exception as exc:
-                last_error = str(exc)
-
-    # ── LLM only — no fallback ───────────────────────────────────────────────
-    if not _GROQ_AVAILABLE:
-        error_msg = "langchain-groq is not installed. Run: pip install langchain-groq"
-    elif not groq_api_key:
-        error_msg = "No Groq API key provided. Add your key in the sidebar."
-    else:
-        error_msg = last_error or "LLM failed to generate a valid response after 3 attempts."
+def _run_smart_expansion(df: pd.DataFrame, context: str, analysis_type: str) -> Dict[str, Any]:
+    smart = []
+    if analysis_type == "eda":
+        smart.append("💡 Suggest running deep profiling or explicit diagnostic correlations to find meaning in the baseline summaries.")
+    elif analysis_type == "statistical":
+        smart.append("💡 Suggest establishing solid control variables, capturing outliers, or testing secondary cohorts for significance validation.")
+    elif analysis_type == "diagnostic":
+        smart.append("💡 Suggest dimensional drill-downs or running causality analysis on key contributors.")
+    elif analysis_type == "pattern":
+        smart.append("💡 Suggest mathematically isolating outliers or employing PCA dimensionality reduction to interpret clusters.")
+    elif analysis_type == "predictive":
+        smart.append("💡 Suggest plotting forecasting bounds, analyzing scenario probabilities, or re-training with engineered features.")
+    elif analysis_type == "prescriptive":
+        smart.append("💡 Suggest deploying A/B testing validations natively in-market to mathematically prove the optimizations.")
+    elif analysis_type == "filtering":
+        return {"data_understanding": "Filtered subset isolated successfully.", "smart_suggestions": ["💡 Proceed with deep analysis on this subset."]}
 
     return {
-        "success":       False,
-        "result":        None,
-        "plan":          None,
-        "intent":        intent,
-        "error":         error_msg,
-        "attempts":      max_retries,
-        "used_fallback": False,
+        "smart_suggestions": smart,
+        "prescriptive_insight": "Ensure data models are constantly monitored. Changes in real-world volatility may rapidly shift optimal ML and heuristic parameters."
     }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Auto-Recovery Pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_analysis_agent(question: str, cleaned_df: pd.DataFrame, schema: Dict, groq_api_key: Optional[str] = None, max_retries: int = 3, session_id: str = "default") -> Dict[str, Any]:
+    intent = "advanced_analytical_agent"
+    if not _GROQ_AVAILABLE or not groq_api_key:
+        return {"success": False, "error": "Groq unavailable or API key missing."}
+
+    llm = ChatGroq(model_name="llama-3.3-70b-versatile", groq_api_key=groq_api_key, temperature=0.0)
+    system_prompt = _SYSTEM_MSG.format(tools_doc=_TOOLS_DOC)
+    user_prompt = f"Schema:\nColumns: {schema.get('columns')}\nNumeric: {schema.get('numeric_columns')}\nQuestion: {question}"
+    messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+    
+    last_error, plan_dict = None, None
+    for attempt in range(1, max_retries + 1):
+        try:
+            if last_error:
+                messages.append({"role": "user", "content": f"⚠️ FAILED:\n{last_error}\nCorrect JSON."})
+                
+            response = llm.invoke(messages)
+            plan_dict = _parse_llm_plan(response.content)
+            
+            analysis_type = plan_dict.get("analysis_type", "eda")
+            explanation = plan_dict.get("explanation", "Performed analysis.")
+            steps = plan_dict.get("plan", [])
+            
+            if not steps: raise ValueError("Empty plan array.")
+                
+            current_df = cleaned_df.copy()
+            execution_log = []
+            
+            for call in steps:
+                t_name, t_args = call.get("tool"), call.get("arguments", {})
+                if t_name not in TOOLS: raise ValueError(f"Tool {t_name} is unregistered.")
+                    
+                fixed_args = _validate_and_fix_columns(current_df, t_name, t_args)
+                meta = TOOLS[t_name]
+                tool_fn = meta["function"]
+                
+                try:
+                    res = tool_fn(current_df, **fixed_args)
+                    is_df_output = isinstance(res, pd.DataFrame)
+                    
+                    if meta.get("updates_df", False):
+                        if is_df_output:
+                            if t_name == "filter_data" and len(res) == len(current_df):
+                                raise ValueError("Filter applied but NO rows removed. Fix arguments.")
+                            current_df = res
+                            execution_log.append(f"✓ [{t_name}]: Transformed pipeline DF to {len(res)} rows.")
+                    else:
+                        if is_df_output:
+                            execution_log.append(f"✓ [{t_name}]: Extracted {len(res)} row <{meta['output_role']}>.")
+                        else:
+                            execution_log.append(f"✓ [{t_name}]: Executed.")
+                except Exception as e:
+                    raise ValueError(f"CRITICAL in [{t_name}]: {str(e)}")
+            
+            expansion = _run_smart_expansion(current_df, question, analysis_type)
+            log_execution({"session": session_id, "query": question, "tools_used": [s.get("tool") for s in steps]})
+            
+            return {
+                "success": True, "result": {"dataframe": current_df, "analysis_type": analysis_type, "explanation": explanation, "expansion": expansion, "execution_log": execution_log},
+                "plan": plan_dict, "intent": intent, "analysis_type": analysis_type, "error": None
+            }
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {str(exc)}\n{traceback.format_exc()}"
+            
+    return {"success": False, "error": f"Failed after {max_retries} attempts. Last Error: {last_error}"}

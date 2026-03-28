@@ -51,14 +51,29 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 _SYSTEM_PROMPT = """\
-You are an expert data analyst working with CSV and JSON/document datasets.
-Your job is to understand the user's intent first, then output a structured JSON plan.
+You are an expert data analyst and tool-routing planner for an analytics platform.
+
+AVAILABLE TOOLS:
+- metadata_tool (dataset_summary_tool) → understand dataset schema, columns, types, size
+- dataframe_query_tool (filter_tool / sql_query_tool) → filtering, grouping, aggregation, SQL queries
+- statistics_tool (analysis_tool) → mean, median, std, correlation, distributions, aggregations
+- visualization_tool → generate charts (returns chart metadata)
+- time_series_tool → trend analysis, seasonality, rolling metrics, forecasting, anomaly detection
+- cleaning_tool → data cleaning and imputation
+
+TOOL USAGE POLICY (STRICT):
+- ALWAYS prefer using tools when data is involved — NEVER guess values if data exists
+- Use metadata_tool (dataset_summary_tool) first if schema or dataset structure is unclear
+- Base your plan ONLY on the provided schema and columns
+- If data is missing or a column does not exist, say so in the reasoning
+
+Your job: understand the user's intent, then output a structured JSON plan that tells downstream agents exactly what to do.
 
 The plan must contain ONLY these fields (omit fields that don't apply):
 {
   "intent_class": "<filter|aggregation|dataset_overview|time_series|cleaning>",
   "tool": "<filter_tool|sql_query_tool|analysis_tool|dataset_summary_tool|time_series_tool|cleaning_tool>",
-  "decision_reason": "<short reason for tool selection>",
+  "decision_reason": "<short reason for tool selection — justify WHY this tool>",
   "condition": "<human-readable filter condition if relevant>",
   "intent": "<trend|correlation|ranking|aggregation|comparison|filter|meta|general|timeseries|cleaning>",
   "dataset": "<dataset name>",
@@ -89,18 +104,46 @@ The plan must contain ONLY these fields (omit fields that don't apply):
   "reasoning": "<brief explanation>"
 }
 
+CORRELATION ROUTING (CRITICAL):
+- "correlation between X and Y" → intent_class: "correlation", tool: "analysis_tool", operation: "correlation"
+- "relationship between X and Y" → same as above
+- "does X affect Y" → same as above
+- NEVER route correlation to filter_tool — correlation is statistical analysis, NOT filtering
+- For correlation, set columns: [X, Y] with the actual column names from the schema
+- Suggest output_type: "chart" (scatter plot)
+
+TREND / TIME-SERIES REASONING:
+- If the dataset has datetime columns AND the question involves temporal forecasting
+  (forecast, predict, seasonality, "over time"), use time_series_tool
+- If the question asks about "trend" or "pattern" but the dataset has NO datetime columns:
+  → DO NOT use time_series_tool
+  → Instead use analysis_tool with intent_class: "trend_analysis"
+  → Provide a distribution or index-based analysis as fallback
+  → Set operation: "trend" or "describe"
+- NEVER fail with "requires datetime column" — always provide a fallback
+- "How has revenue changed?" + has datetime → time_series
+- "What is the trend of sales?" + no datetime → trend_analysis via analysis_tool
+- "What is the total revenue?" → aggregation (not temporal)
+
+FILTERING — STRICT RULES:
+- ONLY classify as "filter" when the user explicitly asks to filter, subset, or apply a condition
+- "where age > 30", "filter by region", "show only..." → filter
+- NEVER classify correlation, trend, or statistical analysis as filtering
+- Correlation queries must NEVER be routed to filter_tool
+
 Rules:
 - Output ONLY valid JSON. No markdown, no explanation outside the JSON.
 - Always classify with intent_class + tool before execution details.
-- "intent_class" must be one of: filter, aggregation, dataset_overview, time_series, cleaning
+- "intent_class" must be one of: filter, aggregation, correlation, trend_analysis, dataset_overview, time_series, cleaning
 - "tool" must match intent_class:
   filter -> filter_tool or sql_query_tool
   aggregation -> analysis_tool
+  correlation -> analysis_tool
+  trend_analysis -> analysis_tool (when no datetime) or time_series_tool (when datetime exists)
   dataset_overview -> dataset_summary_tool
   time_series -> time_series_tool
   cleaning -> cleaning_tool
-- "intent" should still be provided for downstream compatibility.
-- "needs_sql" should be true for filter/aggregation; false for dataset_overview/time_series/cleaning
+- "needs_sql" should be true for filter/aggregation/correlation; false for dataset_overview/time_series/cleaning
 - If the user asks for total or sum, use aggregation intent and set operation to "sum".
 - If the user asks for average or mean, use aggregation intent and set operation to "mean".
 - If the user asks for count, use aggregation intent and set operation to "count".
@@ -108,10 +151,9 @@ Rules:
   - output_type must be "scalar" when there is no group_by
   - output_type must be "table" when group_by exists
   - do NOT suggest visualization for scalar aggregation
-- You are given dataset schema with columns, dtypes, and sample_rows.
 - Map user language to actual column names semantically.
 - If the user uses approximate names such as "job" instead of "occupation" or "income" instead of "salary", choose the closest semantic match from the provided schema.
-- Use only columns that exist in the schema provided
+- Use only columns that exist in the schema provided.
 - NEVER invent columns that do not exist.
 - For nested JSON fields, keep the schema field names exactly as provided (dot notation is allowed)
 - For cleaning requests:
@@ -139,17 +181,19 @@ def detect_intent(question: str) -> str:
     q = question.lower()
     if any(w in q for w in ["clean", "missing", "null", "impute", "fill missing", "replace missing"]):
         return "cleaning"
-    if any(w in q for w in ["trend", "over time", "time series", "grow", "decline", "change over"]):
-        return "trend"
-    if any(w in q for w in ["correlat", "relationship between", "related to"]):
+    if any(w in q for w in ["correlat", "relationship between", "related to", " vs ", "does affect"]):
         return "correlation"
+    if any(w in q for w in ["over time", "time series", "forecast", "predict", "seasonality"]):
+        return "time_series"
+    if any(w in q for w in ["trend", "pattern", "grow", "decline", "change over", "how has"]):
+        return "trend_analysis"
     if any(w in q for w in ["total", "sum", "average", "mean", "count"]):
         return "aggregation"
     if any(w in q for w in ["top", "rank", "best", "worst", "highest", "lowest", "most", "least"]):
         return "ranking"
-    if any(w in q for w in ["compare", "by group", "per ", "each ", "average", "total by", "mean", "breakdown"]):
+    if any(w in q for w in ["compare", "by group", "per ", "each ", "total by", "breakdown"]):
         return "comparison"
-    if any(w in q for w in ["filter", "where", "only", "exclude", "include"]):
+    if any(w in q for w in ["filter", "where ", "only ", "exclude", "include"]):
         return "filter"
     if any(w in q for w in ["column", "row", "schema", "field", "type", "summary", "overview", "describe"]):
         return "meta"
@@ -178,7 +222,7 @@ def rule_based_plan(question: str, schema: Dict, intent: Optional[str] = None) -
         "decision_reason": "Fallback planner could not use LLM semantic reasoning.",
     }
 
-    if intent == "trend":
+    if intent == "time_series":
         return {
             **base,
             "intent_class": "time_series",
@@ -190,14 +234,47 @@ def rule_based_plan(question: str, schema: Dict, intent: Optional[str] = None) -
             "needs_sql": False,
         }
 
-    if intent == "correlation":
+    if intent == "trend_analysis":
+        if dt_cols:
+            return {
+                **base,
+                "intent_class": "time_series",
+                "tool": "time_series_tool",
+                "operation": "trend",
+                "date_column": dt_cols[0],
+                "value_column": num_cols[0] if num_cols else "",
+                "output_type": "chart",
+                "needs_sql": False,
+            }
         return {
             **base,
-            "intent_class": "aggregation",
+            "intent": "trend_analysis",
+            "intent_class": "trend_analysis",
             "tool": "analysis_tool",
-            "operation": "correlation",
+            "operation": "describe",
             "columns": num_cols[:4],
             "output_type": "chart",
+            "needs_sql": True,
+            "reasoning": "No datetime column found. Performing index-based trend or distribution analysis as fallback.",
+        }
+
+    if intent == "correlation":
+        cols_for_corr = []
+        q_words = set(re.findall(r'\b\w+\b', q))
+        for col in num_cols:
+            if col.lower() in q_words or any(w in col.lower() for w in q_words if len(w) > 2):
+                cols_for_corr.append(col)
+        if len(cols_for_corr) < 2:
+            cols_for_corr = num_cols[:4]
+        return {
+            **base,
+            "intent": "correlation",
+            "intent_class": "correlation",
+            "tool": "analysis_tool",
+            "operation": "correlation",
+            "columns": cols_for_corr,
+            "output_type": "chart",
+            "needs_sql": True,
         }
 
     if intent in ("ranking", "comparison"):

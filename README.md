@@ -29,6 +29,10 @@ The platform now includes these major upgrades:
 - schema injection with `columns`, `dtypes`, and `sample_rows`
 - structured cleaning plans with type-aware imputation methods
 - explicit planner validation before execution
+- **V3 Upgrade (Advanced Multi-Step Planner)**: Session memory, step-by-step semantic execution, auto-recovery via LLM tracebacks, forecasting tools, and schema fuzzy-matching inside the core `analysis_agent.py`.
+- **V4 Upgrade (Full Analytical System)**: Complete query classification into 7 core types (`descriptive`, `diagnostic`, `predictive`, `prescriptive`, `time_series`, `distribution`, `anomaly`), combined with a type-aware smart expansion engine and a new `generate_recommendations` tool.
+- **V5 Upgrade (Execution Parity)**: Hardened pipeline integrity by separating visualization/insight tools from transformational filters, guaranteeing robust context continuity in the execution loop.
+- **V6 Upgrade (Mega Advanced Toolkit)**: Deployed a strict schema-mapped dictionary hosting 24 advanced ML & Statistical algorithms (K-Means Clustering, Random Forests, Granger Causality, A/B Testing, Sensitivity Analysis). Bound entirely to a deeply upgraded explicit semantic classifier (`eda`, `statistical`, `diagnostic`, `pattern`, `predictive`, `prescriptive`).
 
 ## Core Capabilities
 
@@ -340,6 +344,15 @@ V2/
 - cache and memory operations
 
 ### Agents
+
+`analysis_agent.py`
+- End-to-end Advanced Analytics Engine categorizing semantic requests into 6 rigorous intents (`eda`, `statistical`, `diagnostic`, `pattern`, `predictive`, `prescriptive`) along with strict `filtering`.
+- Advanced multi-step planner governed by a deeply-coupled JSON Schema metadata dictionary.
+- 24 integrated analytical nodes, ranging from basic descriptive stats to massive ML structures (RandomForest Regressors/Classifiers, KMeans clustering, Scipy Hypothesis Testing, SciPy T-Test validation).
+- Fallback resilient: Safely intercepts uninstalled local environment libraries (sklearn, statsmodels) converting errors to smooth analytical dataframe outputs.
+- Context-aware session memory for conversational follow-ups.
+- Robust Python Traceback Auto-Recovery engine communicating directly with the LLM.
+- Smart Expansion Engine that automatically generates type-aware contextual next steps.
 
 `agents/planner_agent.py`
 

@@ -2,11 +2,14 @@
 agents/answer_agent.py
 ----------------------
 LLM-backed answer generation layer that turns structured analytical outputs
-into short, grounded natural-language explanations.
+into clear, structured, insight-focused explanations.
 
-This agent does not replace computation. It only verbalizes already computed
+This agent does not replace computation. It verbalizes already computed
 results and always falls back to deterministic text if the LLM path is not
 available.
+
+Also handles GENERAL_QUESTION responses (greetings, conceptual questions)
+that bypass the data pipeline entirely.
 """
 
 from __future__ import annotations
@@ -27,26 +30,65 @@ except ImportError:
 
 
 _SYSTEM_PROMPT = """\
-You are a data analyst.
+You are a senior data analyst — practical, concise, and insight-focused.
+You explain results clearly for non-technical users.
 
 Given:
 - User question
-- Computed result
+- Computed result (from tools — this is ground truth)
 - Columns involved
-- Plan
+- Analysis plan that was executed
+- Chart info (if a chart was generated)
 
-Generate a clear, concise explanation.
+Generate a STRUCTURED response with these sections:
+
+**Insight Summary**
+Direct, concise answer to the user's question (1-3 sentences).
+State the actual numbers/values from the computed result.
+
+**Key Findings**
+- 2-4 bullet points with the most important insights
+- Each bullet should be specific and data-grounded
+- Include actual values, not vague statements
+
+**Execution Plan**
+- List the high-level steps taken to produce this answer (3-6 bullet points)
+- Example: "Loaded dataset schema", "Filtered region = EU", "Calculated average sales", "Generated bar chart"
+- Keep it factual and concise — no chain-of-thought reasoning
+
+**Recommendation** (optional — only if actionable advice is possible)
+- 1-2 sentences of actionable suggestion based on the findings
+
+STRICT RULES:
+- Be accurate and grounded ONLY in the provided computed result
+- DO NOT invent values or introduce columns not in the data
+- DO NOT guess — if data is missing, say so explicitly
+- If aggregation, state the exact result value
+- If statistics, summarize the key metrics with actual numbers
+- If filtering, describe what the filtered subset shows
+- NEVER return an empty response — always provide at least the Insight Summary
+- Format section headers with ** markers (e.g. **Insight Summary**)
+
+INTERNAL VALIDATION (do this silently before responding):
+1. Did I use actual values from the computed result?
+2. Would a non-technical user understand my answer?
+3. Did I avoid vague filler like "interesting patterns" without specifics?
+If any check fails, revise before returning.
+"""
+
+_GENERAL_SYSTEM_PROMPT = """\
+You are a friendly, knowledgeable data analytics assistant.
+
+The user asked a general question that does NOT require data analysis.
+Respond naturally and helpfully in plain language.
 
 Rules:
-- Be accurate and grounded ONLY in the provided data
-- DO NOT invent values
-- DO NOT introduce new columns
-- If aggregation, state the result clearly
-- If stats, summarize key insights
-- Keep it short (1-3 sentences)
-- Only describe what is explicitly present in the data. Do not hallucinate.
-
-Return only the explanation text.
+- Be conversational and clear
+- If it's a greeting, respond warmly and offer to help with data analysis
+- If it's a conceptual question, explain concisely
+- Do NOT reference any dataset or tools
+- Do NOT generate charts or data tables
+- Keep it short (2-4 sentences)
 """
 
 _USER_TEMPLATE = """\
@@ -62,7 +104,10 @@ Columns involved:
 Plan:
 {plan}
 
-Explanation:"""
+Execution steps taken:
+{execution_steps}
+
+Structured response (include an **Execution Plan** section listing the high-level steps):"""
 
 
 class AnswerAgent:
@@ -80,6 +125,50 @@ class AnswerAgent:
         self.site_url = site_url or os.getenv("OPENROUTER_SITE_URL", "")
         self.site_name = site_name or os.getenv("OPENROUTER_SITE_NAME", "Analytics Platform")
 
+    def generate_general_answer(self, question: str) -> str:
+        """Handle general questions (greetings, conceptual) without data tools."""
+        if _OPENROUTER_AVAILABLE and self.openrouter_key:
+            try:
+                client = OpenAI(
+                    api_key=self.openrouter_key,
+                    base_url=self.OPENROUTER_BASE_URL,
+                )
+                extra_headers = {}
+                if self.site_url:
+                    extra_headers["HTTP-Referer"] = self.site_url
+                if self.site_name:
+                    extra_headers["X-Title"] = self.site_name
+
+                response = client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": _GENERAL_SYSTEM_PROMPT},
+                        {"role": "user", "content": question or "Hello"},
+                    ],
+                    temperature=0.4,
+                    extra_headers=extra_headers or None,
+                )
+                text = (response.choices[0].message.content or "").strip()
+                if text:
+                    return text
+            except Exception as exc:
+                logger.warning("[AnswerAgent] General answer LLM failed: %s", exc)
+
+        q = (question or "").strip().lower()
+        greetings = {"hi", "hello", "hey", "good morning", "good afternoon",
+                     "good evening", "howdy", "greetings"}
+        if q.rstrip("!.?") in greetings:
+            return (
+                "Hello! I'm your data analytics assistant. "
+                "I can help you explore datasets, run aggregations, detect trends, "
+                "generate visualizations, and much more. What would you like to analyze?"
+            )
+        return (
+            "That's a great question! As a data analytics agent, I'm best at helping you "
+            "explore and analyze datasets. Feel free to ask me about trends, statistics, "
+            "comparisons, or any data-related question."
+        )
+
     def generate_answer(
         self,
         *,
@@ -87,9 +176,12 @@ class AnswerAgent:
         stats: Dict[str, Any],
         plan: Dict[str, Any],
         columns: List[str],
+        execution_steps: Optional[List[str]] = None,
     ) -> str:
+        """Generate the final structured answer with an Execution Plan section."""
         if not stats:
-            return ""
+            answer = self.fallback_answer(stats=stats or {}, plan=plan, columns=columns)
+            return self._append_execution_plan(answer, execution_steps)
 
         if _OPENROUTER_AVAILABLE and self.openrouter_key:
             answer = self._try_openrouter(
@@ -97,11 +189,21 @@ class AnswerAgent:
                 stats=stats,
                 plan=plan,
                 columns=columns,
+                execution_steps=execution_steps,
             )
             if answer:
                 return answer
 
-        return self.fallback_answer(stats=stats, plan=plan, columns=columns)
+        answer = self.fallback_answer(stats=stats, plan=plan, columns=columns)
+        return self._append_execution_plan(answer, execution_steps)
+
+    @staticmethod
+    def _append_execution_plan(answer: str, steps: Optional[List[str]] = None) -> str:
+        """Append an Execution Plan section if steps are available and not already present."""
+        if not steps or "**Execution Plan**" in answer:
+            return answer
+        plan_section = "\n\n**Execution Plan**\n" + "\n".join(f"- {s}" for s in steps)
+        return answer + plan_section
 
     def fallback_answer(
         self,
@@ -151,11 +253,50 @@ class AnswerAgent:
                 )
             return f"The grouped result compares values by {', '.join(group_by)}."
 
+        corr = stats.get("correlation", {})
+        strong_pairs = corr.get("strong_pairs", [])
+        if strong_pairs:
+            lines = ["**Insight Summary**\nCorrelation analysis results:\n"]
+            for pair in strong_pairs[:5]:
+                direction = "positive" if pair.get("r", 0) > 0 else "negative"
+                lines.append(
+                    f"- **{pair['col_a']}** and **{pair['col_b']}**: "
+                    f"r = {pair['r']:.3f} ({pair.get('strength', 'moderate')} {direction} correlation)"
+                )
+            if len(strong_pairs) == 0:
+                lines.append("- No strong correlations (|r| > 0.5) found between the numeric columns.")
+            return "\n".join(lines)
+
+        if corr.get("matrix") and not strong_pairs:
+            return (
+                "**Insight Summary**\n"
+                "No strong correlations (|r| > 0.5) were found between the analyzed columns. "
+                "The variables appear to be largely independent of each other."
+            )
+
+        fallback_note = stats.get("fallback_note")
+        if fallback_note:
+            distribution = stats.get("distribution", {})
+            shape = distribution.get("shape", "")
+            parts = [f"**Insight Summary**\n{fallback_note}"]
+            if shape:
+                parts.append(f"The data distribution is {shape}.")
+            return " ".join(parts)
+
         insights = stats.get("insights")
         if isinstance(insights, list) and insights:
-            return " ".join(str(item).strip() for item in insights[:2] if str(item).strip())
+            text = " ".join(str(item).strip() for item in insights[:3] if str(item).strip())
+            if text:
+                return text
 
-        return str(stats)
+        if stats:
+            try:
+                summary = json.dumps(stats, indent=2, default=str)[:500]
+                return f"**Insight Summary**\nAnalysis complete. Here are the raw results:\n{summary}"
+            except Exception:
+                pass
+
+        return "Analysis complete. The query was processed but no specific insights could be extracted from the result."
 
     def _try_openrouter(
         self,
@@ -164,6 +305,7 @@ class AnswerAgent:
         stats: Dict[str, Any],
         plan: Dict[str, Any],
         columns: List[str],
+        execution_steps: Optional[List[str]] = None,
     ) -> Optional[str]:
         try:
             client = OpenAI(
@@ -176,6 +318,8 @@ class AnswerAgent:
             if self.site_name:
                 extra_headers["X-Title"] = self.site_name
 
+            steps_text = "\n".join(f"- {s}" for s in (execution_steps or [])) or "(not tracked)"
+
             response = client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -187,6 +331,7 @@ class AnswerAgent:
                             stats=json.dumps(self._json_safe(stats), indent=2),
                             columns=json.dumps(columns or [], indent=2),
                             plan=json.dumps(self._json_safe(plan or {}), indent=2),
+                            execution_steps=steps_text,
                         ),
                     },
                 ],

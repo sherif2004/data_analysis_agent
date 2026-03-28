@@ -27,6 +27,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Limits for heavy stats (full data still used for cleaning & Streamlit charts).
+_MAX_CORRELATION_ROWS = 50_000
+_MAX_TS_ANALYSIS_ROWS = 100_000
+_MAX_ROLLING_POINTS_OUT = 500
+_MAX_CHANGEPOINT_ROWS = 30_000
+_MAX_CHI_SQUARE_PAIRS = 55
+_MAX_CHI_UNIQUES = 48
+_HURST_MAX_POINTS = 8_192
+_NORM_TEST_SAMPLE = 2_000
+
 
 # ---------------------------------------------------------------------------
 # Config
@@ -87,6 +97,14 @@ def _json_safe(obj: Any) -> Any:
     if isinstance(obj, float) and (np.isnan(obj) or np.isinf(obj)):
         return None
     return obj
+
+
+def _decimate_list(vals: list, max_points: int) -> list:
+    """Keep at most *max_points* values, evenly spaced, for JSON/plots."""
+    if len(vals) <= max_points:
+        return vals
+    step = max(1, len(vals) // max_points)
+    return vals[::step][:max_points]
 
 
 # ---------------------------------------------------------------------------
@@ -769,16 +787,26 @@ class DataAnalyzer:
             upper = q3 + 1.5 * iqr
             outlier_pct = round(float(((series < lower) | (series > upper)).sum()) / len(series) * 100, 2)
 
-            # Normality test
+            # Normality test (subsample Shapiro — full series is slow on wide tails)
             if len(series) <= 5000:
                 try:
-                    stat, p_norm = stats.shapiro(series)
+                    s_sub = (
+                        series
+                        if len(series) <= _NORM_TEST_SAMPLE
+                        else series.sample(_NORM_TEST_SAMPLE, random_state=0)
+                    )
+                    stat, p_norm = stats.shapiro(s_sub)
                     norm_test = {"test": "shapiro-wilk", "statistic": float(stat), "p_value": float(p_norm)}
                 except Exception:
                     norm_test = {"test": "shapiro-wilk", "error": "failed"}
             else:
                 try:
-                    stat, p_norm = stats.normaltest(series)
+                    s_nt = (
+                        series
+                        if len(series) <= _MAX_CORRELATION_ROWS
+                        else series.sample(_MAX_CORRELATION_ROWS, random_state=0)
+                    )
+                    stat, p_norm = stats.normaltest(s_nt)
                     norm_test = {"test": "dagostino-pearson", "statistic": float(stat), "p_value": float(p_norm)}
                 except Exception:
                     norm_test = {"test": "dagostino-pearson", "error": "failed"}
@@ -869,6 +897,8 @@ class DataAnalyzer:
 
         if len(num_cols) >= 2:
             num_df = self.df[num_cols].dropna()
+            if len(num_df) > _MAX_CORRELATION_ROWS:
+                num_df = num_df.sample(_MAX_CORRELATION_ROWS, random_state=42)
 
             # Pearson
             pearson = num_df.corr(method="pearson")
@@ -895,14 +925,25 @@ class DataAnalyzer:
                         )
             result["strong_pairs"] = strong
 
-        # Chi-square for categorical pairs
+        # Chi-square for categorical pairs (skip huge tables; cap pair count)
         chi_results: list[dict] = []
         for i in range(len(cat_cols)):
+            if len(chi_results) >= _MAX_CHI_SQUARE_PAIRS:
+                break
             for j in range(i + 1, len(cat_cols)):
+                if len(chi_results) >= _MAX_CHI_SQUARE_PAIRS:
+                    break
                 col_a, col_b = cat_cols[i], cat_cols[j]
                 try:
+                    if (
+                        self.df[col_a].nunique() > _MAX_CHI_UNIQUES
+                        or self.df[col_b].nunique() > _MAX_CHI_UNIQUES
+                    ):
+                        continue
                     ct = pd.crosstab(self.df[col_a], self.df[col_b])
                     if ct.shape[0] < 2 or ct.shape[1] < 2:
+                        continue
+                    if ct.size > 2_500:  # avoid pathological sparse wide tables
                         continue
                     chi2, p, dof, _ = chi2_contingency(ct)
                     chi_results.append(
@@ -957,6 +998,10 @@ class DataAnalyzer:
             .sort_values(dt_col)
             .reset_index(drop=True)
         )
+
+        if len(ts_df) > _MAX_TS_ANALYSIS_ROWS:
+            step = max(1, len(ts_df) // _MAX_TS_ANALYSIS_ROWS)
+            ts_df = ts_df.iloc[::step].copy().reset_index(drop=True)
 
         if len(ts_df) < 2:
             return {"available": False, "reason": "fewer than 2 valid timestamps"}
@@ -1036,7 +1081,8 @@ class DataAnalyzer:
             w = min(rolling_window, len(s))
 
             def _roll_list(s: pd.Series, fn: str) -> list:
-                return getattr(s.rolling(window=w, min_periods=1), fn)().round(4).tolist()
+                raw = getattr(s.rolling(window=w, min_periods=1), fn)().round(4).tolist()
+                return _decimate_list(raw, _MAX_ROLLING_POINTS_OUT)
 
             rolling_stats = {
                 "window": w,
@@ -1047,7 +1093,12 @@ class DataAnalyzer:
             }
 
             # ── Stationarity: Hurst exponent + Variance Ratio ─────────────────
-            hurst = self._hurst_exponent(y)
+            if len(y) <= _HURST_MAX_POINTS:
+                y_hurst = y.astype(float)
+            else:
+                _st = max(1, int(np.ceil(len(y) / _HURST_MAX_POINTS)))
+                y_hurst = y[::_st].astype(float)
+            hurst = self._hurst_exponent(y_hurst)
             if hurst is not None:
                 if hurst < 0.45:
                     hurst_interp = "mean-reverting"
@@ -1119,8 +1170,9 @@ class DataAnalyzer:
             # ── Volatility ────────────────────────────────────────────────────
             try:
                 pct_change = pd.Series(y).pct_change().dropna()
-                vol_rolling = (
-                    pct_change.rolling(window=w, min_periods=1).std().round(6).tolist()
+                vol_rolling = _decimate_list(
+                    pct_change.rolling(window=w, min_periods=1).std().round(6).tolist(),
+                    _MAX_ROLLING_POINTS_OUT,
                 )
                 volatility = {
                     "returns_mean":     _safe_float(float(pct_change.mean())),
@@ -1132,8 +1184,13 @@ class DataAnalyzer:
             except Exception:
                 volatility = {}
 
-            # ── Change points ─────────────────────────────────────────────────
-            change_points = self._detect_change_points(y)
+            # ── Change points (O(n) scan — subsample long series) ────────────
+            if len(y) <= _MAX_CHANGEPOINT_ROWS:
+                y_cp = y.astype(float)
+            else:
+                _st = max(1, int(np.ceil(len(y) / _MAX_CHANGEPOINT_ROWS)))
+                y_cp = y[::_st].astype(float)
+            change_points = self._detect_change_points(y_cp)
 
             # ── Period stats ──────────────────────────────────────────────────
             col_ts_df = ts_df.loc[idx, [dt_col, col]].copy()

@@ -100,6 +100,20 @@ class WorkflowState(TypedDict, total=False):
     # Memory
     memory_context: str
 
+    # Critic agent
+    critic_status:  str                  # "approved" | "needs_revision"
+    critic_issues:  List[str]
+
+    # Clarification agent
+    needs_clarification: bool
+    clarification_question: Optional[str]
+
+    # Semantic mapping
+    column_mappings: Dict[str, str]
+
+    # Execution plan tracking
+    execution_steps: List[str]
+
     # Final
     explanation:    str
     answer_summary: str
@@ -146,6 +160,11 @@ class AnalyticsWorkflow:
         vector_memory = None,
         query_cache   = None,
         max_reflection_retries: int = 3,
+        critic_agent  = None,
+        memory_agent  = None,
+        semantic_agent = None,
+        clarification_agent = None,
+        dataset_router = None,
     ) -> None:
         self.engine       = query_engine
         self.json_worker  = json_worker_client
@@ -160,6 +179,11 @@ class AnalyticsWorkflow:
         self.memory       = vector_memory
         self.cache        = query_cache
         self.max_reflection_retries = max(0, int(max_reflection_retries))
+        self.critic       = critic_agent
+        self.session_memory = memory_agent
+        self.semantic     = semantic_agent
+        self.clarification = clarification_agent
+        self.dataset_router = dataset_router
         self._graph       = self._build_graph()
 
     # ------------------------------------------------------------------
@@ -180,6 +204,14 @@ class AnalyticsWorkflow:
         """Execute the full analytics pipeline. Always returns, never raises."""
         t0 = time.perf_counter()
 
+        if self.reflection is not None and hasattr(self.reflection, "reset_attempts"):
+            self.reflection.reset_attempts()
+
+        session_ctx = ""
+        session_mem = self._get_session_memory()
+        if session_mem:
+            session_ctx = session_mem.get_context(question=question, dataset=dataset_name or "")
+
         initial: WorkflowState = {
             "question":       question,
             "dataset_name":   dataset_name or schema.get("dataset", ""),
@@ -197,7 +229,7 @@ class AnalyticsWorkflow:
             "raw_data":       None,
             "current_data":   None,
             "transformations": [],
-            "memory_context": self._get_context(question, dataset_name),
+            "memory_context": session_ctx or self._get_context(question, dataset_name),
             "tool_output":    self._empty_tool_output(),
             "decision":       {},
             "output_type":    "chart",
@@ -214,6 +246,12 @@ class AnalyticsWorkflow:
             "retries":        0,
             "reflection_retry": False,
             "reflection_notes": None,
+            "critic_status":  "",
+            "critic_issues":  [],
+            "needs_clarification": False,
+            "clarification_question": None,
+            "column_mappings": {},
+            "execution_steps": [f"Received query: '{question[:60]}...'"] if len(question) > 60 else [f"Received query: '{question}'"],
         }
 
         try:
@@ -246,6 +284,9 @@ class AnalyticsWorkflow:
 
             b = StateGraph(WorkflowState)
             b.add_node("intent",     self._intent_node)
+            b.add_node("clarification", self._clarification_node)
+            b.add_node("general_answer", self._general_answer_node)
+            b.add_node("semantic_mapping", self._semantic_mapping_node)
             b.add_node("planner",    self._planner_node)
             b.add_node("timeseries", self._ts_node)
             b.add_node("sql",        self._sql_node)
@@ -253,11 +294,30 @@ class AnalyticsWorkflow:
             b.add_node("reflection", self._reflection_node)
             b.add_node("stats",      self._stats_node)
             b.add_node("answer",     self._answer_node)
+            b.add_node("critic",     self._critic_node)
             b.add_node("viz",        self._viz_node)
             b.add_node("memory",     self._memory_node)
 
             b.set_entry_point("intent")
-            b.add_edge("intent", "planner")
+            b.add_conditional_edges(
+                "intent",
+                self._route_after_intent,
+                {
+                    "general_answer": "general_answer",
+                    "clarification": "clarification",
+                    "planner": "planner",
+                },
+            )
+            b.add_edge("general_answer", "memory")
+            b.add_conditional_edges(
+                "clarification",
+                self._route_after_clarification,
+                {
+                    "memory": "memory",
+                    "semantic_mapping": "semantic_mapping",
+                },
+            )
+            b.add_edge("semantic_mapping", "planner")
 
             b.add_conditional_edges(
                 "planner",
@@ -290,14 +350,22 @@ class AnalyticsWorkflow:
                 self._route_after_answer,
                 {
                     "viz": "viz",
+                    "critic": "critic",
                     "memory": "memory",
                 },
             )
-            b.add_edge("viz",        "memory")
+            b.add_edge("critic",     "viz")
+            b.add_conditional_edges(
+                "viz",
+                self._route_after_viz,
+                {
+                    "memory": "memory",
+                },
+            )
             b.add_edge("memory",     END)
 
             graph = b.compile()
-            logger.info("[Workflow] LangGraph graph compiled (with timeseries node).")
+            logger.info("[Workflow] LangGraph graph compiled (with critic, semantic, clarification nodes).")
             return graph
         except ImportError:
             logger.warning("[Workflow] langgraph not installed — sequential mode.")
@@ -310,12 +378,35 @@ class AnalyticsWorkflow:
     # Routing
     # ------------------------------------------------------------------
 
+    def _route_after_intent(self, state: WorkflowState) -> str:
+        """Route general questions directly, others through clarification check."""
+        intent = str(state.get("classified_intent") or state.get("intent") or "").lower().strip()
+        if intent == "general_question":
+            return "general_answer"
+        return "clarification"
+
+    def _route_after_clarification(self, state: WorkflowState) -> str:
+        """If clarification needed, stop pipeline and return question to user."""
+        if state.get("needs_clarification"):
+            return "memory"
+        return "semantic_mapping"
+
+    def _route_after_viz(self, state: WorkflowState) -> str:
+        return "memory"
+
     def _route_after_planner(self, state: WorkflowState) -> str:
         if state.get("query_error"):
             return "reflection" if state.get("plan") else "memory"
 
         decision = state.get("decision", {})
+        plan = state.get("plan", {})
         tool = str(decision.get("tool", "")).lower().strip()
+        intent = str(state.get("intent") or plan.get("intent") or "general").lower().strip()
+        intent_class = str(plan.get("intent_class") or "").lower().strip()
+
+        if intent in ("correlation", "trend_analysis") or intent_class in ("correlation", "trend_analysis"):
+            return "sql"
+
         if tool == "time_series_tool":
             return "timeseries"
         if tool in {"dataset_summary_tool", "cleaning_tool"}:
@@ -323,10 +414,13 @@ class AnalyticsWorkflow:
         if tool in ("filter_tool", "sql_query_tool", "analysis_tool"):
             return "sql"
 
-        intent    = state.get("intent", "general")
-        needs_sql = state.get("plan", {}).get("needs_sql", True)
-        if intent in ("timeseries", "forecast", "trend", "anomaly", "seasonality", "anomaly_detection"):
+        needs_sql = plan.get("needs_sql", True)
+        if intent in ("timeseries", "forecast", "anomaly", "seasonality", "anomaly_detection"):
             return "timeseries"
+        if intent == "trend" and state.get("schema", {}).get("datetime_columns"):
+            return "timeseries"
+        if intent == "trend":
+            return "sql"
         if intent == "meta" or not needs_sql:
             return "memory"
         return "sql"
@@ -334,7 +428,7 @@ class AnalyticsWorkflow:
     def _route_after_reflection(self, state: WorkflowState) -> str:
         if state.get("reflection_retry"):
             intent = str(state.get("intent", "")).lower().strip()
-            if intent in {"timeseries", "forecast", "trend", "anomaly", "seasonality", "anomaly_detection"}:
+            if intent in {"timeseries", "forecast", "anomaly", "seasonality", "anomaly_detection"}:
                 return "timeseries"
             return "sql"
 
@@ -343,8 +437,12 @@ class AnalyticsWorkflow:
 
         classified_intent = str(state.get("classified_intent") or "").lower().strip()
         intent = str(state.get("intent", "")).lower().strip()
+        intent_class = str(state.get("plan", {}).get("intent_class") or "").lower().strip()
+
         if classified_intent == "aggregation":
             return "answer"
+        if classified_intent in ("correlation", "trend_analysis") or intent_class in ("correlation", "trend_analysis"):
+            return "stats"
         if intent in {"meta", "cleaning"}:
             return "memory"
         if intent in {"timeseries", "forecast", "trend", "anomaly", "seasonality", "anomaly_detection"}:
@@ -354,11 +452,7 @@ class AnalyticsWorkflow:
     def _route_after_answer(self, state: WorkflowState) -> str:
         if state.get("query_error") or state.get("error"):
             return "memory"
-        if str(state.get("classified_intent", "")).lower().strip() == "aggregation":
-            return "memory"
-        if str(state.get("output_type", "")).lower().strip() == "scalar":
-            return "memory"
-        return "viz"
+        return "critic"
 
     # ------------------------------------------------------------------
     # Nodes
@@ -380,28 +474,156 @@ class AnalyticsWorkflow:
         except Exception as exc:
             logger.warning("[Workflow:intent] Classification failed: %s", exc)
             result = {
+                "category": "data_analysis",
                 "intent": "general_analysis",
                 "confidence": 0.0,
                 "reason": str(exc),
             }
 
         classified_intent = str(result.get("intent") or "general_analysis").strip().lower()
+        category = str(result.get("category", "data_analysis")).strip().lower()
         confidence = float(result.get("confidence", 0.0) or 0.0)
         reason = str(result.get("reason", "")).strip()
+
+        if category == "general_question" or classified_intent == "general_question":
+            classified_intent = "general_question"
+
         return {
             **state,
             "classified_intent": classified_intent,
             "intent": classified_intent,
             "intent_confidence": confidence,
             "intent_reason": reason,
+            "execution_steps": self._track_step(state, f"Classified intent: {classified_intent} (confidence: {confidence:.0%})"),
             "transformations": self._append_transformation(
                 state,
                 {
                     "stage": "intent",
                     "status": "ok",
+                    "category": category,
                     "intent": classified_intent,
                     "confidence": confidence,
                     "reason": reason,
+                },
+            ),
+        }
+
+    def _general_answer_node(self, state: WorkflowState) -> WorkflowState:
+        """Handle general questions (greetings, conceptual) with a direct LLM response — no tools."""
+        logger.info("[Workflow:general_answer] Responding to general question.")
+        agent = self._get_answer_agent()
+        explanation = ""
+        if agent is not None:
+            try:
+                explanation = agent.generate_general_answer(state.get("question", ""))
+            except Exception as exc:
+                logger.warning("[Workflow:general_answer] Failed: %s", exc)
+
+        if not explanation:
+            explanation = (
+                "Hello! I'm your data analytics assistant. "
+                "I can help you explore datasets, run aggregations, detect trends, "
+                "and generate visualizations. What would you like to analyze?"
+            )
+
+        return {
+            **state,
+            "explanation": explanation,
+            "answer_summary": explanation,
+            "intent": "general_question",
+            "output_type": "text",
+            "transformations": self._append_transformation(
+                state,
+                {
+                    "stage": "general_answer",
+                    "status": "ok",
+                    "note": "General question — no data tools used.",
+                },
+            ),
+        }
+
+    def _clarification_node(self, state: WorkflowState) -> WorkflowState:
+        """Check if the query is ambiguous and needs clarification before proceeding."""
+        logger.info("[Workflow:clarification] Checking query ambiguity.")
+        agent = self._get_clarification_agent()
+        session_ctx = ""
+        if self.session_memory:
+            session_ctx = self.session_memory.get_context(
+                question=state.get("question", ""),
+                dataset=state.get("dataset_name", ""),
+            )
+        try:
+            result = agent.check(
+                question=state.get("question", ""),
+                schema=state.get("schema", {}),
+                intent=str(state.get("classified_intent") or state.get("intent") or ""),
+                confidence=float(state.get("intent_confidence", 0.0) or 0.0),
+                session_context=session_ctx,
+            )
+        except Exception as exc:
+            logger.warning("[Workflow:clarification] Failed: %s", exc)
+            result = {"needs_clarification": False}
+
+        if result.get("needs_clarification"):
+            cq = str(result.get("clarification_question") or "Could you be more specific?")
+            return {
+                **state,
+                "needs_clarification": True,
+                "clarification_question": cq,
+                "explanation": cq,
+                "answer_summary": cq,
+                "execution_steps": self._track_step(state, "Detected ambiguous query — asking for clarification"),
+                "transformations": self._append_transformation(
+                    state,
+                    {
+                        "stage": "clarification",
+                        "status": "needs_clarification",
+                        "question": cq,
+                        "reason": result.get("reason", ""),
+                    },
+                ),
+            }
+
+        return {
+            **state,
+            "needs_clarification": False,
+            "clarification_question": None,
+            "execution_steps": self._track_step(state, "Query is clear — proceeding with analysis"),
+            "transformations": self._append_transformation(
+                state,
+                {"stage": "clarification", "status": "clear"},
+            ),
+        }
+
+    def _semantic_mapping_node(self, state: WorkflowState) -> WorkflowState:
+        """Resolve user language column references to actual dataset columns."""
+        logger.info("[Workflow:semantic_mapping] Resolving column references.")
+        agent = self._get_semantic_agent()
+        try:
+            result = agent.resolve(
+                question=state.get("question", ""),
+                schema=state.get("schema", {}),
+                plan=state.get("plan"),
+            )
+        except Exception as exc:
+            logger.warning("[Workflow:semantic_mapping] Failed: %s", exc)
+            result = {"mappings": {}, "confidence": 0.0, "resolved_plan": state.get("plan")}
+
+        mappings = result.get("mappings", {})
+        return {
+            **state,
+            "column_mappings": mappings,
+            "execution_steps": self._track_step(
+                state,
+                f"Mapped column references: {mappings}" if mappings else "No column mapping needed",
+            ),
+            "transformations": self._append_transformation(
+                state,
+                {
+                    "stage": "semantic_mapping",
+                    "status": "ok",
+                    "mappings": mappings,
+                    "confidence": result.get("confidence", 0.0),
                 },
             ),
         }
@@ -915,8 +1137,17 @@ class AnalyticsWorkflow:
     def _answer_node(self, state: WorkflowState) -> WorkflowState:
         logger.info("[Workflow:answer]")
         payload = self._answer_payload(state)
+        exec_steps = list(state.get("execution_steps") or [])
+
         if not payload:
-            return {**state, "explanation": state.get("explanation", "")}
+            existing = state.get("explanation", "")
+            if not existing:
+                existing = self._generate_analytical_explanation(state)
+            return {
+                **state,
+                "explanation": existing,
+                "execution_steps": self._track_step(state, "Generated answer from available data"),
+            }
 
         explanation = ""
         agent = self._get_answer_agent()
@@ -926,6 +1157,7 @@ class AnalyticsWorkflow:
                 stats=payload,
                 plan=state.get("plan", {}),
                 columns=self._columns_for_answer(state),
+                execution_steps=exec_steps,
             )
 
         if not explanation:
@@ -934,11 +1166,67 @@ class AnalyticsWorkflow:
         return {
             **state,
             "explanation": explanation,
+            "execution_steps": self._track_step(state, "Generated structured answer"),
             "transformations": self._append_transformation(
                 state,
                 {
                     "stage": "answer",
                     "status": "ok" if explanation else "empty",
+                },
+            ),
+        }
+
+    def _critic_node(self, state: WorkflowState) -> WorkflowState:
+        """Hard validation gate — validates and optionally rewrites the answer."""
+        logger.info("[Workflow:critic] Validating answer quality.")
+        critic = self._get_critic_agent()
+        has_chart = state.get("figure") is not None or bool(state.get("viz_config", {}).get("type"))
+
+        tool_outputs = {
+            "stats": state.get("stats", {}),
+            "plan": state.get("plan", {}),
+            "row_count": state.get("row_count", 0),
+            "insights": state.get("insights", []),
+        }
+
+        try:
+            result = critic.validate(
+                question=state.get("question", ""),
+                answer=state.get("explanation", ""),
+                tool_outputs=tool_outputs,
+                plan=state.get("plan", {}),
+                has_chart=has_chart,
+            )
+        except Exception as exc:
+            logger.warning("[Workflow:critic] Validation failed: %s", exc)
+            result = {
+                "status": "approved",
+                "issues": [],
+                "improved_answer": state.get("explanation", ""),
+            }
+
+        status = str(result.get("status", "approved"))
+        improved = str(result.get("improved_answer") or state.get("explanation") or "")
+        issues = result.get("issues", [])
+
+        if status == "needs_revision" and improved:
+            logger.info("[Workflow:critic] Answer revised. Issues: %s", issues)
+
+        return {
+            **state,
+            "explanation": improved or state.get("explanation", ""),
+            "critic_status": status,
+            "critic_issues": issues if isinstance(issues, list) else [],
+            "execution_steps": self._track_step(
+                state,
+                f"Answer validated by critic: {status}" + (f" ({len(issues)} issues fixed)" if issues else ""),
+            ),
+            "transformations": self._append_transformation(
+                state,
+                {
+                    "stage": "critic",
+                    "status": status,
+                    "issues": issues,
                 },
             ),
         }
@@ -987,6 +1275,17 @@ class AnalyticsWorkflow:
             print("Tool Output:", result)
             return {**final_state, "tool_output": tool_output}
 
+        # General questions bypass data tools entirely.
+        if str(state.get("intent", "")).lower().strip() == "general_question":
+            explanation = state.get("explanation") or state.get("answer_summary") or "How can I help you?"
+            tool_output = {
+                **self._empty_tool_output(),
+                "explanation": explanation,
+            }
+            result = tool_output
+            print("Tool Output:", result)
+            return {**state, "answer_summary": explanation, "tool_output": tool_output}
+
         # Meta/no-SQL questions still need renderable output for the UI.
         intent = state.get("intent", "general")
         needs_sql = state.get("plan", {}).get("needs_sql", True)
@@ -1023,6 +1322,24 @@ class AnalyticsWorkflow:
             except Exception as exc:
                 logger.debug(f"[Workflow:memory] Store failed: {exc}")
 
+        session_mem = self._get_session_memory()
+        try:
+            chart_config = None
+            viz_cfg = state.get("viz_config") or {}
+            if viz_cfg and viz_cfg.get("type") and viz_cfg.get("type") != "none":
+                chart_config = dict(viz_cfg)
+            session_mem.update_context(
+                question=state.get("question", ""),
+                intent=str(state.get("classified_intent") or state.get("intent") or ""),
+                plan=state.get("plan"),
+                chart_config=chart_config,
+                answer_summary=summary[:300],
+                dataset_name=state.get("dataset_name", ""),
+                schema=state.get("schema"),
+            )
+        except Exception as exc:
+            logger.debug("[Workflow:memory] Session memory update failed: %s", exc)
+
         final_state = {**state, "explanation": summary, "answer_summary": summary}
         tool_output = self._build_tool_output(final_state)
         result = tool_output
@@ -1035,6 +1352,17 @@ class AnalyticsWorkflow:
 
     def _run_sequential(self, state: WorkflowState) -> WorkflowState:
         state = self._intent_node(state)
+
+        if str(state.get("classified_intent") or "").lower().strip() == "general_question":
+            state = self._general_answer_node(state)
+            return self._memory_node(state)
+
+        state = self._clarification_node(state)
+        if state.get("needs_clarification"):
+            return self._memory_node(state)
+
+        state = self._semantic_mapping_node(state)
+
         state = self._planner_node(state)
         if state.get("query_error"):
             state = self._reflection_node(state)
@@ -1063,12 +1391,14 @@ class AnalyticsWorkflow:
 
             if str(state.get("classified_intent", "")).lower().strip() == "aggregation":
                 state = self._answer_node(state)
+                state = self._critic_node(state)
                 return self._memory_node(state)
             if intent in ("timeseries", "forecast", "trend", "anomaly", "seasonality", "anomaly_detection", "cleaning"):
                 return self._memory_node(state)
 
             state = self._stats_node(state)
             state = self._answer_node(state)
+            state = self._critic_node(state)
             state = self._viz_node(state)
             break
 
@@ -1202,6 +1532,37 @@ class AnalyticsWorkflow:
             self.intent_classifier = IntentAgent()
         return self.intent_classifier
 
+    def _get_critic_agent(self):
+        if self.critic is None:
+            from agents.critic_agent import CriticAgent
+            self.critic = CriticAgent()
+        return self.critic
+
+    def _get_clarification_agent(self):
+        if self.clarification is None:
+            from agents.clarification_agent import ClarificationAgent
+            self.clarification = ClarificationAgent()
+        return self.clarification
+
+    def _get_semantic_agent(self):
+        if self.semantic is None:
+            from agents.schema_semantic_agent import SchemaSemanticAgent
+            self.semantic = SchemaSemanticAgent()
+        return self.semantic
+
+    def _get_session_memory(self):
+        if self.session_memory is None:
+            from agents.memory_agent import MemoryAgent
+            self.session_memory = MemoryAgent()
+        return self.session_memory
+
+    @staticmethod
+    def _track_step(state: WorkflowState, step: str) -> List[str]:
+        """Append a high-level execution step for the Execution Plan section."""
+        existing = list(state.get("execution_steps") or [])
+        existing.append(step)
+        return existing
+
     def _answer_payload(self, state: WorkflowState) -> Dict[str, Any]:
         if str(state.get("output_type", "")).lower().strip() == "scalar":
             scalar_value = state.get("last_result")
@@ -1291,8 +1652,12 @@ class AnalyticsWorkflow:
             "aggregation": "aggregation",
             "grouping": "aggregation",
             "filtering": "filter",
+            "correlation": "correlation",
+            "trend_analysis": "trend_analysis",
             "visualization": "",
             "general_analysis": "",
+            "general_question": "",
+            "time_series": "time_series",
         }.get(intent, "")
 
     @staticmethod
@@ -1357,6 +1722,29 @@ class AnalyticsWorkflow:
                     enforced["column"] = target_column
                     enforced["agg_column"] = target_column
             enforced["output_type"] = self._determine_output_type(enforced)
+
+        elif internal_intent == "correlation":
+            enforced["intent_class"] = "correlation"
+            enforced["intent"] = "correlation"
+            enforced["tool"] = "analysis_tool"
+            enforced["operation"] = "correlation"
+            enforced["needs_sql"] = True
+            enforced["output_type"] = "chart"
+
+        elif internal_intent == "trend_analysis":
+            schema = state.get("schema", {})
+            if schema.get("datetime_columns"):
+                enforced["intent_class"] = "time_series"
+                enforced["intent"] = "timeseries"
+                enforced["tool"] = "time_series_tool"
+                enforced["needs_sql"] = False
+            else:
+                enforced["intent_class"] = "trend_analysis"
+                enforced["intent"] = "trend_analysis"
+                enforced["tool"] = "analysis_tool"
+                enforced["operation"] = enforced.get("operation") or "describe"
+                enforced["needs_sql"] = True
+                enforced["output_type"] = "chart"
 
         elif internal_intent == "filter":
             enforced["intent_class"] = "filter"
@@ -1513,7 +1901,24 @@ class AnalyticsWorkflow:
             if tool != "time_series_tool":
                 return "Invalid tool routing for time-series query."
             if not schema.get("datetime_columns"):
-                return "Time-series analysis requires at least one datetime column."
+                logger.info("[Workflow:validate] No datetime column for time_series — will downgrade to trend_analysis.")
+                plan["intent_class"] = "trend_analysis"
+                plan["tool"] = "analysis_tool"
+                plan["operation"] = "describe"
+                plan["needs_sql"] = True
+                decision["intent"] = "trend_analysis"
+                decision["tool"] = "analysis_tool"
+                return None
+
+        if intent_class == "trend_analysis":
+            if tool not in ("analysis_tool", "time_series_tool"):
+                plan["tool"] = "analysis_tool"
+                decision["tool"] = "analysis_tool"
+
+        if intent_class == "correlation":
+            if tool not in ("analysis_tool", "sql_query_tool"):
+                plan["tool"] = "analysis_tool"
+                decision["tool"] = "analysis_tool"
 
         if intent_class == "filter" and tool == "time_series_tool":
             return "Filtering queries cannot use the time-series tool."
@@ -1554,8 +1959,16 @@ class AnalyticsWorkflow:
             if not col:
                 return "Filter condition is missing a column name."
 
-        if intent_class == "filter" and not (plan.get("filter_conditions") or []):
-            return "Could not detect a valid filter condition. Example: age > 40"
+        actual_intent = str(plan.get("intent") or "").lower().strip()
+        if actual_intent in ("correlation", "trend_analysis", "trend", "general_analysis"):
+            pass
+        elif intent_class == "filter" and not (plan.get("filter_conditions") or []):
+            logger.info("[Workflow:validate] Filter intent without conditions — reclassifying as general_analysis.")
+            plan["intent_class"] = "aggregation"
+            plan["tool"] = "analysis_tool"
+            plan["operation"] = "describe"
+            decision["intent"] = "general_analysis"
+            decision["tool"] = "analysis_tool"
 
         return None
 
@@ -2032,13 +2445,27 @@ class AnalyticsWorkflow:
             if insights:
                 explanation = " | ".join(insights[:2])
         if not explanation:
-            explanation = "Analysis complete."
+            explanation = "Analysis complete. The query was processed successfully."
         out["explanation"] = explanation
         out["summary"] = (
             state.get("viz_decision", {}).get("summary")
             or state.get("viz_config", {}).get("summary")
             or explanation
         )
+
+        exec_steps = state.get("execution_steps")
+        if exec_steps:
+            out["execution_steps"] = exec_steps
+
+        if state.get("needs_clarification"):
+            out["needs_clarification"] = True
+            out["clarification_question"] = state.get("clarification_question", "")
+
+        critic_status = state.get("critic_status")
+        if critic_status:
+            out["critic_status"] = critic_status
+            out["critic_issues"] = state.get("critic_issues", [])
+
         return out
 
     def _ts_plan_from_schema(self, question: str, schema: Dict) -> Dict:
